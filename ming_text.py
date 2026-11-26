@@ -115,7 +115,16 @@ class BailingAttention(nn.Module):
 
     def forward(self, x, attention_mask, freqs_cis, optimized_attention, input_norm=None):
         batch, seq_len, _ = x.shape
-        if input_norm is not None and hasattr(comfy.ops, "linear_input_act") and x.device.type == "cuda":
+        can_fuse_norm = (
+            input_norm is not None
+            and hasattr(comfy.ops, "linear_input_act")
+            and x.device.type == "cuda"
+            and not getattr(input_norm, "comfy_force_forward", False)
+            and not getattr(input_norm, "comfy_force_cast_weights", False)
+            and len(getattr(input_norm, "weight_function", ())) == 0
+            and getattr(input_norm, "weight_lowvram_function", None) is None
+        )
+        if can_fuse_norm:
             norm_w = comfy.ops.cast_to_input(input_norm.weight, x, copy=False)
             qkv = comfy.ops.linear_input_act(self.query_key_value, x, "rms_norm", norm_w, input_norm.eps)
         else:

@@ -365,6 +365,126 @@ class MingNativeTests(unittest.TestCase):
         self.assertEqual(clip.images[0].shape[-1], 3)
         self.assertEqual(len(result[0][1]["reference_latents"]), 1)
 
+    def test_comfy_lora_loader_compatibility(self):
+        import comfy.model_patcher
+        import comfy.sd
+        from comfyui_ming_native.integration import MingBaseModel
+        from comfyui_ming_native.speed_patch import _SPEED_PATCH_KEY, patch_ming_dit
+
+        torch.manual_seed(11)
+        unet_cfg = {
+            "image_model": "ming_image",
+            "patch_size": 2,
+            "in_channels": 16,
+            "dim": 384,
+            "n_layers": 2,
+            "n_refiner_layers": 1,
+            "n_heads": 3,
+            "n_kv_heads": 3,
+            "ffn_dim_multiplier": 1.0,
+            "cap_feat_dim": 64,
+            "axes_dims": [32, 48, 48],
+            "axes_lens": [128, 128, 128],
+            "qk_norm": True,
+            "z_image_modulation": True,
+            "time_scale": 1000.0,
+            "masked_pad_multiple": 32,
+        }
+        model_cfg = MingModelConfig(unet_cfg)
+        model_cfg.unet_config = dict(unet_cfg)
+        model_cfg.set_inference_dtype(torch.float32, torch.float32)
+        base_model = MingBaseModel(model_cfg, device=torch.device("cpu"))
+        for p in base_model.parameters():
+            p.data.uniform_(-0.02, 0.02)
+
+        mp = comfy.model_patcher.ModelPatcher(base_model, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+        x = torch.randn(1, 16, 1, 8, 8)
+        t = torch.tensor([0.5])
+        cap = torch.randn(1, 4, 64)
+        direct = torch.randn(1, 3, 384)
+        ref_frame = [torch.randn(1, 16, 8, 8)]
+
+        # Synthetic LoRA mixing Diffusers split to_q/to_out.0 + generic cap_embedder + fused qkv
+        r = 4
+        lora_sd = {
+            "transformer.layers.0.attention.to_q.lora_A.weight": torch.randn(r, 384) * 0.2,
+            "transformer.layers.0.attention.to_q.lora_B.weight": torch.randn(384, r) * 0.2,
+            "transformer.layers.0.attention.to_out.0.lora_A.weight": torch.randn(r, 384) * 0.2,
+            "transformer.layers.0.attention.to_out.0.lora_B.weight": torch.randn(384, r) * 0.2,
+            "diffusion_model.cap_embedder.1.lora_down.weight": torch.randn(r, 64) * 0.2,
+            "diffusion_model.cap_embedder.1.lora_up.weight": torch.randn(384, r) * 0.2,
+            "diffusion_model.layers.1.attention.qkv.lora_down.weight": torch.randn(r, 384) * 0.2,
+            "diffusion_model.layers.1.attention.qkv.lora_up.weight": torch.randn(384 * 3, r) * 0.2,
+        }
+
+        def run_patcher(patcher):
+            patcher.patch_model(torch.device("cpu"))
+            patcher.inject_model()
+            patcher.pre_run()
+            try:
+                opts = {"wrappers": patcher.wrappers}
+                return patcher.model.diffusion_model(
+                    x, t, cap, 4, direct_context=direct, ref_frames=ref_frame, transformer_options=opts
+                ).detach().clone()
+            finally:
+                patcher.eject_model()
+                patcher.unpatch_model(torch.device("cpu"))
+
+        # 1. Baseline without LoRA vs Optimize -> run -> Load LoRA AFTER Optimize
+        opt_first = patch_ming_dit(mp, vbar_prefetch=False, cache_static_cond=True, fuse_rms_mod_qkv=False)
+        out_no_lora = run_patcher(opt_first)
+
+        lora_after_opt, _ = comfy.sd.load_lora_for_models(opt_first, None, lora_sd, 1.0, 0.0)
+        # Verify ON_CLONE gave the LoRA clone an isolated speed runner
+        runner_a = opt_first.wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL][_SPEED_PATCH_KEY][0]
+        runner_b = lora_after_opt.wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL][_SPEED_PATCH_KEY][0]
+        self.assertIsNot(runner_a, runner_b)
+        out_opt_then_lora = run_patcher(lora_after_opt)
+
+        # 2. Load LoRA BEFORE Optimize, and unpatched ComfyUI LoRA baseline
+        lora_plain, _ = comfy.sd.load_lora_for_models(mp, None, lora_sd, 1.0, 0.0)
+        out_lora_plain = run_patcher(lora_plain)
+        opt_after_lora = patch_ming_dit(lora_plain, vbar_prefetch=False, cache_static_cond=True, fuse_rms_mod_qkv=False)
+        out_lora_then_opt = run_patcher(opt_after_lora)
+
+        # LoRA must actually change the output and both node orders must match ComfyUI's plain LoRA output
+        self.assertFalse(torch.allclose(out_no_lora, out_lora_plain, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(out_opt_then_lora, out_lora_plain, atol=1e-5, rtol=1e-5))
+        self.assertTrue(torch.allclose(out_lora_then_opt, out_lora_plain, atol=1e-5, rtol=1e-5))
+
+        # 3. Bypass LoRA after Optimize must match normal LoRA on non-sliced keys (upstream BypassLoRA skips sliced q/k/v tuples)
+        bypass_lora_sd = {k: v for k, v in lora_sd.items() if ".to_q." not in k}
+        lora_plain_nonsliced, _ = comfy.sd.load_lora_for_models(mp, None, bypass_lora_sd, 1.0, 0.0)
+        out_lora_plain_nonsliced = run_patcher(lora_plain_nonsliced)
+        bypass_after_opt, _ = comfy.sd.load_bypass_lora_for_models(opt_first, None, bypass_lora_sd, 1.0, 0.0)
+        out_bypass = run_patcher(bypass_after_opt)
+        self.assertFalse(torch.allclose(out_no_lora, out_bypass, atol=1e-4, rtol=1e-4))
+        self.assertTrue(torch.allclose(out_bypass, out_lora_plain_nonsliced, atol=1e-4, rtol=1e-4))
+
+    def test_moe_experts_w4a8_lora_weight_function_fallback(self):
+        torch.manual_seed(12)
+        original = torch.randn(32, 256, dtype=torch.float16) * 0.05
+        packed, params = AsymW4A8Int8Layout.quantize(original, codebook=False)
+        checkpoint = {
+            "weight": packed.view(2, 16, 128),
+            "weight_s_rel": params.scale.view(2, 16, 16),
+            "weight_s_channel": params.s_channel.view(2, 16),
+            "comfy_quant": torch.tensor(list(json.dumps({"format": "asym_w4a8_int8"}).encode()), dtype=torch.uint8),
+        }
+        experts = ming_operations({}, torch.float16, expert_mode="auto", compute_mode="fast_quantized").MoEExperts(
+            2, 256, 16, bias=False, device="cpu", dtype=torch.float16
+        )
+        experts.load_state_dict(checkpoint, strict=True)
+        delta = torch.randn(32, 256, dtype=torch.float16) * 0.02
+        experts.weight_function = [lambda w: w + delta.to(w.device, w.dtype)]
+
+        inputs = torch.randn(3, 256, dtype=torch.float16)
+        expected_w = QuantizedTensor(packed, "AsymW4A8Int8Layout", params).dequantize()[16:] + delta[16:]
+        expected = torch.nn.functional.linear(inputs, expected_w)
+        with experts.bank_resident(inputs, active_experts=[1]):
+            actual = experts.expert_linear(inputs, 1)
+        self.assertTrue(torch.allclose(actual, expected, atol=1e-3, rtol=1e-3))
+
 
 if __name__ == "__main__":
     unittest.main()

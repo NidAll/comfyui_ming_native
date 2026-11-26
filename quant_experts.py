@@ -122,6 +122,10 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
         def _build_fast_bank(self, weight, bias, inputs, index_map=None):
             if full_precision_mm or not isinstance(weight, QuantizedTensor):
                 return None
+            if getattr(self, "comfy_force_forward", False) or getattr(self, "comfy_force_cast_weights", False):
+                return None
+            if len(getattr(self, "weight_function", ())) > 0 or len(getattr(self, "bias_function", ())) > 0:
+                return None
             if weight._qdata.ndim != 2 or inputs.ndim != 2:
                 return None
             if not _layout_supports_fast_cuda(weight._layout_cls, inputs.device):
@@ -163,7 +167,14 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
                 return False
             if self.weight.device.type != "cpu" or self.weight._qdata.ndim != 2:
                 return False
-            if len(getattr(self, "weight_function", ())) > 0 or len(getattr(self, "bias_function", ())) > 0:
+            if (
+                len(getattr(self, "weight_function", ())) > 0
+                or len(getattr(self, "bias_function", ())) > 0
+                or getattr(self, "weight_lowvram_function", None) is not None
+                or getattr(self, "bias_lowvram_function", None) is not None
+                or getattr(self, "comfy_force_forward", False)
+                or getattr(self, "comfy_force_cast_weights", False)
+            ):
                 return False
             return len(active_experts) < int(0.75 * self.num_experts)
 
@@ -265,7 +276,13 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
         def _expert_linear_impl(self, inputs, weight, bias, index, bias_index=None):
             if bias_index is None:
                 bias_index = index
-            expert = self._expert_qt_from(weight, index) if isinstance(weight, QuantizedTensor) else weight[index]
+            if isinstance(weight, QuantizedTensor):
+                expert = self._expert_qt_from(weight, index)
+            elif weight.ndim == 2:
+                r0 = index * self.out_features
+                expert = weight[r0 : r0 + self.out_features]
+            else:
+                expert = weight[index]
             expert_bias = comfy.ops.cast_to_input(bias[bias_index], inputs, copy=False) if bias is not None else None
             if isinstance(expert, QuantizedTensor):
                 expert = comfy.ops.cast_to_input(expert.dequantize(), inputs, copy=False)

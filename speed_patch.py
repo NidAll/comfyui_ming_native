@@ -117,13 +117,48 @@ def _can_fuse_rms_mod_qkv(block, x: torch.Tensor, timestep_zero_index) -> bool:
     weight = getattr(qkv, "weight", None)
     if not isinstance(weight, QuantizedTensor) or weight._layout_cls != "TensorWiseINT8Layout":
         return False
-    if getattr(qkv, "_full_precision_mm", False) or getattr(qkv, "comfy_force_forward", False):
+    if getattr(qkv, "_full_precision_mm", False) or getattr(qkv, "comfy_force_forward", False) or getattr(qkv, "comfy_force_cast_weights", False):
         return False
     if len(getattr(qkv, "weight_function", ())) > 0 or len(getattr(qkv, "bias_function", ())) > 0:
         return False
-    if len(getattr(block.attention_norm1, "weight_function", ())) > 0:
+    norm1 = block.attention_norm1
+    if (
+        getattr(norm1, "comfy_force_forward", False)
+        or getattr(norm1, "comfy_force_cast_weights", False)
+        or len(getattr(norm1, "weight_function", ())) > 0
+        or getattr(norm1, "weight_lowvram_function", None) is not None
+    ):
         return False
     return True
+
+
+_SPEED_PATCH_KEY = "ming_native_speed_patch"
+
+
+def _cond_modules_patch_signature(dit) -> tuple:
+    """Fingerprint LoRA/weight-patch state on modules whose outputs are cached in _cond_cache."""
+    sig = []
+    for attr in ("cap_embedder", "context_refiner", "x_embedder"):
+        root = getattr(dit, attr, None)
+        if root is None:
+            continue
+        for module in root.modules():
+            weight = getattr(module, "weight", None)
+            bias = getattr(module, "bias", None)
+            if weight is None and bias is None:
+                continue
+            sig.append(
+                (
+                    id(weight),
+                    tuple(id(fn) for fn in getattr(module, "weight_function", ())),
+                    id(getattr(module, "weight_lowvram_function", None)),
+                    id(bias),
+                    tuple(id(fn) for fn in getattr(module, "bias_function", ())),
+                    getattr(module, "comfy_force_forward", False),
+                    getattr(module, "comfy_force_cast_weights", False),
+                )
+            )
+    return tuple(sig)
 
 
 def _run_joint_block(
@@ -314,12 +349,24 @@ class MingDiTSpeedRunner:
         self._cond_cache: list[_StaticCondEntry] = []
         self._fb_state = _FBCacheState()
         self._attn_cache: dict = {}
+        self._patch_state_key: tuple = ()
         self.stats = {"cond_cache_hits": 0, "cond_cache_misses": 0, "fbcache_hits": 0}
 
     def clear_caches(self):
         self._cond_cache.clear()
         self._fb_state.reset()
         self._attn_cache.clear()
+
+    def sync_patch_state(self, model_patcher):
+        """Invalidate caches whenever LoRA/weight patches or bypass injections change."""
+        state = (
+            getattr(model_patcher, "patches_uuid", None),
+            tuple(sorted(getattr(model_patcher, "injections", {}).keys())),
+            getattr(model_patcher, "is_injected", False),
+        )
+        if state != self._patch_state_key:
+            self.clear_caches()
+            self._patch_state_key = state
 
     def _lookup_static_cond(
         self,
@@ -367,7 +414,22 @@ class MingDiTSpeedRunner:
         rope_opts = transformer_options.get("rope_options", None)
         rope_key = tuple(sorted(rope_opts.items())) if isinstance(rope_opts, dict) else None
         ref_shapes = tuple(tuple(r.shape) for r in ref_frames)
-        shape_key = (B, C, F, H, W, x.dtype, device, rope_key, ref_shapes, dit.pad_tokens_multiple, getattr(dit, "masked_pad_multiple", None))
+        cond_patch_sig = _cond_modules_patch_signature(dit)
+        shape_key = (
+            B,
+            C,
+            F,
+            H,
+            W,
+            x.dtype,
+            device,
+            rope_key,
+            ref_shapes,
+            dit.pad_tokens_multiple,
+            getattr(dit, "masked_pad_multiple", None),
+            self._patch_state_key,
+            cond_patch_sig,
+        )
 
         entry = self._lookup_static_cond(shape_key, cap_feats, direct_context, ref_frames)
         if entry is not None:
@@ -582,7 +644,7 @@ class MingDiTSpeedRunner:
             and not comfy.model_management.in_training
         )
         sigma_val = float(timesteps.reshape(-1)[0].item()) if use_fbcache else -1.0
-        fb_shape_key = (tuple(img.shape), img.dtype, img.device, cap_size[0])
+        fb_shape_key = (tuple(img.shape), img.dtype, img.device, cap_size[0], self._patch_state_key)
         if use_fbcache:
             if (
                 self._fb_state.shape_key != fb_shape_key
@@ -698,6 +760,34 @@ class MingDiTSpeedRunner:
         return -img
 
 
+def _attach_speed_runner(model_patcher, config: MingSpeedConfig) -> MingDiTSpeedRunner:
+    """Attach an isolated MingDiTSpeedRunner and clone/pre-run/cleanup lifecycle hooks."""
+    model_patcher.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _SPEED_PATCH_KEY)
+    for cb_type in (
+        comfy.patcher_extension.CallbacksMP.ON_CLONE,
+        comfy.patcher_extension.CallbacksMP.ON_PRE_RUN,
+        comfy.patcher_extension.CallbacksMP.ON_CLEANUP,
+    ):
+        model_patcher.remove_callbacks_with_key(cb_type, _SPEED_PATCH_KEY)
+
+    runner = MingDiTSpeedRunner(config)
+    model_patcher.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _SPEED_PATCH_KEY, runner)
+
+    def _on_clone(_orig, cloned):
+        _attach_speed_runner(cloned, config)
+
+    def _on_pre_run(mp):
+        runner.sync_patch_state(mp)
+
+    def _on_cleanup(_mp):
+        runner.clear_caches()
+
+    model_patcher.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_CLONE, _SPEED_PATCH_KEY, _on_clone)
+    model_patcher.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_PRE_RUN, _SPEED_PATCH_KEY, _on_pre_run)
+    model_patcher.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_CLEANUP, _SPEED_PATCH_KEY, _on_cleanup)
+    return runner
+
+
 def patch_ming_dit(
     model,
     vbar_prefetch: bool = True,
@@ -719,6 +809,5 @@ def patch_ming_dit(
         skip_layers=parse_skip_layers(skip_layers),
         fbcache_threshold=fbcache_threshold,
     )
-    runner = MingDiTSpeedRunner(config)
-    cloned.add_wrapper(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, runner)
+    _attach_speed_runner(cloned, config)
     return cloned
