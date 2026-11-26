@@ -332,13 +332,32 @@ class MingNativeTests(unittest.TestCase):
         self.assertEqual(nb["metadata"]["kaggle"]["accelerator"], "nvidiaTeslaT4")
 
     def test_workflow_links(self):
+        import comfy_api.latest._io as _io
+
         root = Path(__file__).resolve().parents[1] / "workflows"
-        for name in ("ming_design_w4a8_int8.json", "ming_design_edit_w4a8_int8.json", "ming_0_2_design_fast.json"):
+        for name in (
+            "ming_design_w4a8_int8.json",
+            "ming_design_edit_w4a8_int8.json",
+            "ming_0_2_design_fast.json",
+            "ming_0_2_design_edit_fast.json",
+        ):
             with self.subTest(name=name):
                 workflow = json.loads((root / name).read_text())
                 nodes = {node["id"]: node for node in workflow["nodes"]}
                 self.assertEqual(nodes[7]["widgets_values"][2:4], [12, 1.0])
                 self.assertEqual(nodes[6]["widgets_values"], [1024, 1024, 1, 1])
+                for node in workflow["nodes"]:
+                    if node["type"] == "MingNativeTextEncoderLoader":
+                        self.assertEqual(len(node["widgets_values"]), 4)
+                    elif node["type"] == "MingNativeSpeedPatch":
+                        self.assertEqual(len(node["widgets_values"]), 7)
+                    elif node["type"] == "MingNativeTextEncodeEdit":
+                        # Verify V3 Autogrow slot names expand cleanly under ComfyUI's live parser
+                        live_inputs = {inp["name"]: "LINK" for inp in node["inputs"]}
+                        live_inputs["prompt"] = node["widgets_values"][0]
+                        out = {"required": {}, "optional": {}, "dynamic_paths": {}, "dynamic_paths_default_value": {}}
+                        _io.parse_class_inputs(out, live_inputs, MingNativeTextEncodeEdit.INPUT_TYPES())
+                        self.assertIn("images.image_1", out["dynamic_paths"])
                 for link_id, source, output, target, input_index, data_type in workflow["links"]:
                     self.assertIn(link_id, nodes[source]["outputs"][output]["links"])
                     self.assertEqual(nodes[target]["inputs"][input_index]["link"], link_id)
@@ -355,15 +374,36 @@ class MingNativeTests(unittest.TestCase):
                 return [[torch.zeros(1, 2, 4), {"direct_context": torch.ones(1, 2, 4)}]]
 
         class Vae:
+            def __init__(self):
+                self.seen_channels = []
+
             def encode(self, image):
+                self.seen_channels.append(image.shape[-1])
                 return torch.zeros(1, 16, 1, 4, 4)
 
         clip = Clip()
+        vae = Vae()
         image = torch.zeros(1, 32, 32, 4)
-        result = MingNativeTextEncodeEdit.execute(clip, "edit", {"image_1": image}, vae=Vae()).result[0]
+        # 1. Standard V3 Autogrow dict input (and RGBA -> RGB strip for both CLIP and VAE)
+        result = MingNativeTextEncodeEdit.execute(clip, "edit", {"image_1": image}, vae=vae).result[0]
         self.assertEqual(len(clip.images), 1)
         self.assertEqual(clip.images[0].shape[-1], 3)
+        self.assertEqual(vae.seen_channels, [3])
         self.assertEqual(len(result[0][1]["reference_latents"]), 1)
+
+        # 2. Legacy top-level image_1 / image_2 kwargs fallback (e.g. older workflows)
+        vae2 = Vae()
+        result_legacy = MingNativeTextEncodeEdit.execute(
+            clip, "edit", {}, vae=vae2, image_2=image, image_1=image
+        ).result[0]
+        self.assertEqual(len(clip.images), 2)
+        self.assertEqual(vae2.seen_channels, [3, 3])
+        self.assertEqual(len(result_legacy[0][1]["reference_latents"]), 2)
+
+        # 3. Zero reference images
+        result_empty = MingNativeTextEncodeEdit.execute(clip, "t2i", {}, vae=vae2).result[0]
+        self.assertEqual(len(clip.images), 0)
+        self.assertNotIn("reference_latents", result_empty[0][1])
 
     def test_comfy_lora_loader_compatibility(self):
         import comfy.model_patcher
@@ -484,6 +524,65 @@ class MingNativeTests(unittest.TestCase):
         with experts.bank_resident(inputs, active_experts=[1]):
             actual = experts.expert_linear(inputs, 1)
         self.assertTrue(torch.allclose(actual, expected, atol=1e-3, rtol=1e-3))
+
+    def test_edit_mode_tail_pruning_and_fast_vision_parity(self):
+        from comfy.text_encoders import qwen_vl
+        from comfyui_ming_native.ming_text import _run_vision_fast
+
+        torch.manual_seed(17)
+        # 1. Multi-reference edit mode: lossless target-only last-layer + FinalLayer tail pruning
+        model = MingNextDiT(
+            patch_size=2, in_channels=16, dim=384, n_layers=4, n_refiner_layers=1,
+            n_heads=3, n_kv_heads=3, ffn_dim_multiplier=1.0, cap_feat_dim=64,
+            axes_dims=[32, 48, 48], axes_lens=[128, 128, 128], qk_norm=True,
+            z_image_modulation=True, time_scale=1000.0,
+            operations=comfy.ops.manual_cast, device="cpu", dtype=torch.float32,
+        )
+        for p in model.parameters():
+            p.data.uniform_(-0.02, 0.02)
+
+        x = torch.randn(1, 16, 1, 8, 8)
+        cap = torch.randn(1, 5, 64)
+        direct = torch.randn(1, 4, 384)
+        refs = [torch.randn(1, 16, 8, 8), torch.randn(1, 16, 8, 8)]
+
+        runner = MingDiTSpeedRunner(MingSpeedConfig(vbar_prefetch=False, cache_static_cond=True, fuse_rms_mod_qkv=False))
+        opts = {"wrappers": {comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL: {"ming_speed": [runner]}}}
+
+        ref_out = model(x, torch.tensor([0.7]), cap, 5, direct_context=direct, ref_frames=refs)
+        fast_out = model(x, torch.tensor([0.7]), cap, 5, direct_context=direct, ref_frames=refs, transformer_options=dict(opts))
+        self.assertTrue(torch.allclose(ref_out, fast_out, atol=1e-5, rtol=1e-5))
+
+        # Edit-mode FBCache uses target-slice delta and produces finite, target-shaped outputs on skip steps
+        fb_runner = MingDiTSpeedRunner(
+            MingSpeedConfig(vbar_prefetch=False, cache_static_cond=True, fuse_rms_mod_qkv=False, fbcache_threshold=10.0)
+        )
+        fb_opts = {"wrappers": {comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL: {"ming_speed": [fb_runner]}}}
+        for sigma in (0.95, 0.80, 0.65, 0.50, 0.15):
+            out = model(x, torch.tensor([sigma]), cap, 5, direct_context=direct, ref_frames=refs, transformer_options=dict(fb_opts))
+            self.assertEqual(tuple(out.shape), tuple(x.shape))
+            self.assertTrue(torch.isfinite(out).all().item())
+        self.assertEqual(fb_runner.stats["fbcache_hits"], 1)
+
+        # 2. Fast batched-window Vision Tower parity vs upstream Qwen2VLVisionTransformer
+        vision = qwen_vl.Qwen2VLVisionTransformer(
+            hidden_size=64, output_hidden_size=128, intermediate_size=128,
+            num_heads=4, num_layers=2, window_size=56,
+            device="cpu", dtype=torch.float32, ops=comfy.ops.manual_cast,
+        )
+        vision.fullatt_block_indexes = [1]
+        for p in vision.parameters():
+            p.data.uniform_(-0.02, 0.02)
+
+        # Uniform windows (grid 8x8 -> 4x4 merged -> 2x2 windows of 16 patches) and mixed edge windows (grid 10x6)
+        for grid_h, grid_w in ((8, 8), (10, 6)):
+            with self.subTest(grid=(grid_h, grid_w)):
+                n_patches = grid_h * grid_w
+                pixels = torch.randn(n_patches, 3 * 2 * 14 * 14, dtype=torch.float32)
+                grid_thw = torch.tensor([[1, grid_h, grid_w]], dtype=torch.long)
+                ref_v = vision(pixels, grid_thw)
+                fast_v = _run_vision_fast(vision, pixels, grid_thw, vbar_prefetch=False)
+                self.assertTrue(torch.allclose(ref_v, fast_v, atol=1e-5, rtol=1e-5))
 
 
 if __name__ == "__main__":

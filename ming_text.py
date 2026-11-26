@@ -286,6 +286,13 @@ def _build_routing_plan(batch, seq_len, blocks, device):
     )
 
 
+def _drain_prefetch_queue(prefetch_queue, device):
+    if prefetch_queue is not None and len(prefetch_queue) >= 2:
+        if len(prefetch_queue) > 2:
+            del prefetch_queue[1:-1]
+        _model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
+
+
 class BailingMoeV2(nn.Module):
     def __init__(self, config, device=None, dtype=None, ops=None, vbar_prefetch=True):
         super().__init__()
@@ -343,8 +350,7 @@ class BailingMoeV2(nn.Module):
                     _model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, layer, x.dtype)
                 x = layer(x, mask, freqs_cis, optimized_attention, image_mask, routing_plan=routing_plan)
         finally:
-            if prefetch_queue is not None:
-                _model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None)
+            _drain_prefetch_queue(prefetch_queue, x.device)
         x = self.norm(x)
         captured.append(x)
         return x, captured
@@ -375,9 +381,125 @@ class MingConnector(nn.Module):
                     _model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, layer, x.dtype)
                 x, _ = layer(x, attention_mask=None, freqs_cis=freqs_cis, optimized_attention=optimized_attention)
         finally:
-            if prefetch_queue is not None:
-                _model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None)
+            _drain_prefetch_queue(prefetch_queue, x.device)
         return self.norm(x)
+
+
+def _run_vision_block_fast(block, hidden_states, position_embeddings, cu_seqlens, optimized_attention):
+    """Run Qwen2-VL VisionBlock in native activation dtype with batched equal-length window attention."""
+    if getattr(block, "comfy_force_forward", False) or getattr(block.attn, "comfy_force_forward", False):
+        return block(hidden_states, position_embeddings, cu_seqlens, optimized_attention=optimized_attention)
+
+    residual = hidden_states
+    h = block.norm1(hidden_states)
+
+    attn = block.attn
+    seq_length, _ = h.shape
+    qkv = attn.qkv(h.unsqueeze(0))
+    qkv = qkv.reshape(1, seq_length, 3, attn.num_heads, attn.head_dim)
+    q, k, v = qkv.reshape(seq_length, 3, attn.num_heads, attn.head_dim).permute(1, 0, 2, 3).unbind(0)
+
+    if position_embeddings is not None:
+        cos, sin = position_embeddings
+        cos = cos.unsqueeze(-2)
+        sin = sin.unsqueeze(-2)
+        q = (q * cos) + (qwen_vl.rotate_half(q) * sin)
+        k = (k * cos) + (qwen_vl.rotate_half(k) * sin)
+
+    # [1, heads, seq_len, head_dim]
+    q = q.transpose(0, 1).unsqueeze(0)
+    k = k.transpose(0, 1).unsqueeze(0)
+    v = v.transpose(0, 1).unsqueeze(0)
+
+    lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+    num_win = len(lengths)
+    if num_win == 1:
+        attn_out = optimized_attention(q, k, v, attn.num_heads, skip_reshape=True)
+    elif len(set(lengths)) == 1:
+        # All windows share identical length -> single batched attention call instead of 36 Python calls.
+        win_len = lengths[0]
+        qb = q.reshape(attn.num_heads, num_win, win_len, attn.head_dim).transpose(0, 1).contiguous()
+        kb = k.reshape(attn.num_heads, num_win, win_len, attn.head_dim).transpose(0, 1).contiguous()
+        vb = v.reshape(attn.num_heads, num_win, win_len, attn.head_dim).transpose(0, 1).contiguous()
+        attn_out = optimized_attention(qb, kb, vb, attn.num_heads, skip_reshape=True).reshape(1, seq_length, -1)
+    else:
+        # Group windows by length (typically 2-4 unique sizes on non-112-aligned edges) to minimize launches.
+        offsets = cu_seqlens[:-1].tolist()
+        groups = {}
+        for idx, (start, length) in enumerate(zip(offsets, lengths)):
+            groups.setdefault(length, []).append((idx, start))
+        out_chunks = [None] * num_win
+        for length, items in groups.items():
+            if len(items) == 1:
+                idx, start = items[0]
+                end = start + length
+                out_chunks[idx] = optimized_attention(
+                    q[:, :, start:end], k[:, :, start:end], v[:, :, start:end], attn.num_heads, skip_reshape=True
+                )
+            else:
+                qb = torch.cat([q[:, :, s : s + length] for _, s in items], dim=0)
+                kb = torch.cat([k[:, :, s : s + length] for _, s in items], dim=0)
+                vb = torch.cat([v[:, :, s : s + length] for _, s in items], dim=0)
+                ob = optimized_attention(qb, kb, vb, attn.num_heads, skip_reshape=True)
+                for b_i, (idx, _) in enumerate(items):
+                    out_chunks[idx] = ob[b_i : b_i + 1]
+        attn_out = torch.cat(out_chunks, dim=1)
+
+    attn_out = attn.proj(attn_out.reshape(seq_length, -1))
+    hidden_states = residual + attn_out
+    hidden_states = hidden_states + block.mlp(block.norm2(hidden_states))
+    return hidden_states
+
+
+def _run_vision_fast(vision, pixel_values, image_grid_thw, vbar_prefetch=True):
+    """BF16/FP16-safe, batched-window, VBAR-prefetched forward for Qwen2VLVisionTransformer."""
+    optimized_attention = optimized_attention_for_device(pixel_values.device, mask=False, small_input=True)
+    hidden_states = vision.patch_embed(pixel_values)
+
+    window_index, cu_window_seqlens = vision.get_window_index(image_grid_thw)
+    window_index = window_index.to(device=hidden_states.device)
+    # Keep cu_* on CPU: only consumed for Python window length/offset slicing (avoids per-block GPU syncs).
+    cu_window_seqlens = torch.unique_consecutive(torch.tensor(cu_window_seqlens, dtype=torch.int32))
+    position_embeddings = vision.get_position_embeddings(image_grid_thw, hidden_states.device)
+
+    seq_len, _ = hidden_states.size()
+    spatial_merge_unit = vision.spatial_merge_size * vision.spatial_merge_size
+
+    hidden_states = hidden_states.reshape(seq_len // spatial_merge_unit, spatial_merge_unit, -1)[window_index, :, :].reshape(seq_len, -1)
+    position_embeddings = position_embeddings.reshape(seq_len // spatial_merge_unit, spatial_merge_unit, -1)[window_index, :, :].reshape(seq_len, -1)
+    position_embeddings = torch.cat((position_embeddings, position_embeddings), dim=-1)
+    position_embeddings = (
+        position_embeddings.cos().to(hidden_states.dtype),
+        position_embeddings.sin().to(hidden_states.dtype),
+    )
+
+    grid_cpu = image_grid_thw.detach().cpu()
+    cu_seqlens = torch.repeat_interleave(grid_cpu[:, 1] * grid_cpu[:, 2], grid_cpu[:, 0]).cumsum(
+        dim=0, dtype=torch.int32
+    )
+    cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
+
+    prefetch_queue = None
+    if vbar_prefetch and _model_prefetch is not None:
+        prefetch_queue = _model_prefetch.make_prefetch_queue(
+            list(vision.blocks) + [vision.merger], hidden_states.device, {"prefetch_dynamic_vbars": True}
+        )
+
+    try:
+        for i, block in enumerate(vision.blocks):
+            if prefetch_queue is not None:
+                _model_prefetch.prefetch_queue_pop(prefetch_queue, hidden_states.device, block, hidden_states.dtype)
+            cu_seqlens_now = cu_seqlens if i in vision.fullatt_block_indexes else cu_window_seqlens
+            hidden_states = _run_vision_block_fast(block, hidden_states, position_embeddings, cu_seqlens_now, optimized_attention)
+
+        if prefetch_queue is not None:
+            _model_prefetch.prefetch_queue_pop(prefetch_queue, hidden_states.device, vision.merger, hidden_states.dtype)
+        hidden_states = vision.merger(hidden_states)
+    finally:
+        _drain_prefetch_queue(prefetch_queue, hidden_states.device)
+
+    reverse_indices = torch.argsort(window_index)
+    return hidden_states[reverse_indices, :]
 
 
 class MingImageEncoder(nn.Module):
@@ -387,6 +509,9 @@ class MingImageEncoder(nn.Module):
         super().__init__()
         cfg = dict(config_dict)
         vbar_prefetch = cfg.pop("vbar_prefetch", True)
+        compute_mode = cfg.pop("compute_mode", "fast_quantized")
+        self.vbar_prefetch = vbar_prefetch
+        self.compute_mode = compute_mode
         config = BailingMoeV2Config(**cfg)
         connector_config = MingConnectorConfig()
         self.num_layers = config.num_hidden_layers
@@ -415,7 +540,20 @@ class MingImageEncoder(nn.Module):
             return self.query_tokens, None
         if embed["type"] == "image":
             pixels, grid = qwen_vl.process_qwen2vl_images(embed["data"], min_pixels=451584, max_pixels=451584)
-            feats = self.vision(pixels.to(device, dtype=torch.float32), grid)
+            if self.compute_mode == "full_precision_mm":
+                feats = self.vision(pixels.to(device, dtype=torch.float32), grid)
+            else:
+                vision_dtype = torch.float32
+                if torch.device(device).type == "cuda":
+                    w_dtype = getattr(self.vision.patch_embed.proj.weight, "dtype", torch.float32)
+                    if w_dtype in (torch.bfloat16, torch.float16):
+                        vision_dtype = w_dtype
+                feats = _run_vision_fast(
+                    self.vision,
+                    pixels.to(device=device, dtype=vision_dtype),
+                    grid,
+                    vbar_prefetch=self.vbar_prefetch,
+                )
             return F.normalize(self.linear_proj(feats), dim=-1), grid
         return None, None
 
@@ -480,12 +618,12 @@ class MingImageTokenizer(sd1_clip.SD1Tokenizer):
 
 
 class MingImageClipModel(sd1_clip.SDClipModel):
-    def __init__(self, device="cpu", dtype=None, model_options={}, vbar_prefetch=True):
+    def __init__(self, device="cpu", dtype=None, model_options={}, vbar_prefetch=True, compute_mode="fast_quantized"):
         super().__init__(
             device=device,
             layer="last",
             layer_idx=None,
-            textmodel_json_config={"vbar_prefetch": vbar_prefetch},
+            textmodel_json_config={"vbar_prefetch": vbar_prefetch, "compute_mode": compute_mode},
             dtype=dtype,
             special_tokens={"pad": 156892},
             layer_norm_hidden_state=False,
@@ -527,7 +665,13 @@ class MingImageTEModel(sd1_clip.SD1ClipModel):
 def te(dtype_llama=None, llama_quantization_metadata=None, expert_mode="auto", compute_mode="fast_quantized", vbar_prefetch=True):
     class _ClipModel(MingImageClipModel):
         def __init__(self, device="cpu", dtype=None, model_options={}):
-            super().__init__(device=device, dtype=dtype, model_options=model_options, vbar_prefetch=vbar_prefetch)
+            super().__init__(
+                device=device,
+                dtype=dtype,
+                model_options=model_options,
+                vbar_prefetch=vbar_prefetch,
+                compute_mode=compute_mode,
+            )
 
     class MingImageTEModel_(MingImageTEModel):
         _expert_mode = expert_mode

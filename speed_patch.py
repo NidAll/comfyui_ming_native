@@ -34,6 +34,13 @@ except ImportError:
     _model_prefetch = None
 
 
+def _drain_prefetch_queue(prefetch_queue, device):
+    if prefetch_queue is not None and len(prefetch_queue) >= 2:
+        if len(prefetch_queue) > 2:
+            del prefetch_queue[1:-1]
+        _model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
+
+
 def parse_skip_layers(spec: str) -> set[int]:
     result = set()
     if not spec:
@@ -172,12 +179,13 @@ def _run_joint_block(
     fuse_rms_mod_qkv: bool = True,
     preferred_attention=None,
     override_attention: bool = False,
+    query_slice: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     if transformer_options is None:
         transformer_options = {}
 
     use_fused_qkv = fuse_rms_mod_qkv and _can_fuse_rms_mod_qkv(block, x, timestep_zero_index)
-    if not use_fused_qkv and not override_attention:
+    if not use_fused_qkv and not override_attention and query_slice is None:
         return block(
             x,
             x_mask,
@@ -189,6 +197,9 @@ def _run_joint_block(
 
     attn = block.attention
     pref_att = preferred_attention if override_attention else getattr(attn, "comfy_attention", None)
+    if query_slice is not None and pref_att is not None and getattr(pref_att, "method", None) in ("comfy_kitchen_sol", "comfy_kitchen_int8"):
+        # Asymmetric Q < KV lengths (final-layer target-only pruning) use SDPA/FlashAttention.
+        pref_att = None
 
     def _run_attention_from_qkv(qkv_out: torch.Tensor) -> torch.Tensor:
         bsz, seqlen, _ = qkv_out.shape
@@ -201,7 +212,15 @@ def _run_joint_block(
             ],
             dim=-1,
         )
-        xq = xq.view(bsz, seqlen, attn.n_local_heads, attn.head_dim)
+        if query_slice is not None:
+            q0, q1 = query_slice
+            xq = xq[:, q0:q1]
+            q_len = q1 - q0
+            freqs_q = freqs_cis[:, q0:q1]
+        else:
+            q_len = seqlen
+            freqs_q = freqs_cis
+        xq = xq.view(bsz, q_len, attn.n_local_heads, attn.head_dim)
         xk = xk.view(bsz, seqlen, attn.n_local_kv_heads, attn.head_dim)
         xv = xv.view(bsz, seqlen, attn.n_local_kv_heads, attn.head_dim)
 
@@ -210,20 +229,24 @@ def _run_joint_block(
             k_scale, _, k_offload = comfy.ops.cast_bias_weight(attn.k_norm, xk, offloadable=True)
             epsilon = attn.q_norm.eps if attn.q_norm.eps is not None else torch.finfo(torch.float32).eps
             try:
-                if attn.n_local_heads == attn.n_local_kv_heads:
+                if query_slice is None and attn.n_local_heads == attn.n_local_kv_heads:
                     xq, xk = _ck.rms_rope(xq, xk, freqs_cis, q_scale, k_scale, epsilon)
                 else:
-                    xq = _ck.rms_rope1(xq, freqs_cis, q_scale, epsilon)
+                    xq = _ck.rms_rope1(xq, freqs_q, q_scale, epsilon)
                     xk = _ck.rms_rope1(xk, freqs_cis, k_scale, epsilon)
             finally:
                 comfy.ops.uncast_bias_weight(attn.q_norm, q_scale, None, q_offload)
                 comfy.ops.uncast_bias_weight(attn.k_norm, k_scale, None, k_offload)
         else:
-            from comfy.ldm.flux.math import apply_rope
+            from comfy.ldm.flux.math import apply_rope, apply_rope1
 
             xq = attn.q_norm(xq)
             xk = attn.k_norm(xk)
-            xq, xk = apply_rope(xq, xk, freqs_cis)
+            if query_slice is None:
+                xq, xk = apply_rope(xq, xk, freqs_cis)
+            else:
+                xq = apply_rope1(xq, freqs_q)
+                xk = apply_rope1(xk, freqs_cis)
 
         n_rep = attn.n_local_heads // attn.n_local_kv_heads
         if n_rep > 1:
@@ -244,6 +267,8 @@ def _run_joint_block(
         )
         return attn.out(output)
 
+    x_out = x[:, query_slice[0]:query_slice[1]] if query_slice is not None else x
+
     if block.modulation:
         assert adaln_input is not None
         scale_msa, gate_msa, scale_mlp, gate_mlp = block.adaLN_modulation(adaln_input).chunk(4, dim=1)
@@ -256,28 +281,28 @@ def _run_joint_block(
         else:
             h_attn = modulate(block.attention_norm1(x), scale_msa, timestep_zero_index=timestep_zero_index)
             attn_out = _run_attention_from_qkv(attn.qkv(h_attn))
-        x = x + apply_gate(
+        x_out = x_out + apply_gate(
             gate_msa.unsqueeze(1).tanh(),
             block.attention_norm2(clamp_fp16(attn_out)),
             timestep_zero_index=timestep_zero_index,
         )
-        x = x + apply_gate(
+        x_out = x_out + apply_gate(
             gate_mlp.unsqueeze(1).tanh(),
             block.ffn_norm2(
                 clamp_fp16(
                     block.feed_forward(
-                        modulate(block.ffn_norm1(x), scale_mlp, timestep_zero_index=timestep_zero_index)
+                        modulate(block.ffn_norm1(x_out), scale_mlp, timestep_zero_index=timestep_zero_index)
                     )
                 )
             ),
             timestep_zero_index=timestep_zero_index,
         )
-        return x
+        return x_out
 
     attn_out = _run_attention_from_qkv(attn.qkv(block.attention_norm1(x)))
-    x = x + block.attention_norm2(clamp_fp16(attn_out))
-    x = x + block.ffn_norm2(block.feed_forward(block.ffn_norm1(x)))
-    return x
+    x_out = x_out + block.attention_norm2(clamp_fp16(attn_out))
+    x_out = x_out + block.ffn_norm2(block.feed_forward(block.ffn_norm1(x_out)))
+    return x_out
 
 
 def _tensor_matches(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
@@ -452,8 +477,18 @@ class MingDiTSpeedRunner:
             if masked_pad is not None:
                 cap_feats_len = -(-cap_feats_len // masked_pad) * masked_pad
 
-            for layer in dit.context_refiner:
-                cap_e = layer(cap_e, None, cap_freqs_cis, transformer_options=transformer_options)
+            ctx_prefetch = None
+            if self.config.vbar_prefetch and _model_prefetch is not None and len(dit.context_refiner) > 0:
+                ctx_opts = dict(transformer_options)
+                ctx_opts["prefetch_dynamic_vbars"] = True
+                ctx_prefetch = _model_prefetch.make_prefetch_queue(list(dit.context_refiner), device, ctx_opts)
+            try:
+                for layer in dit.context_refiner:
+                    if ctx_prefetch is not None:
+                        _model_prefetch.prefetch_queue_pop(ctx_prefetch, device, layer, cap_e.dtype)
+                    cap_e = layer(cap_e, None, cap_freqs_cis, transformer_options=transformer_options)
+            finally:
+                _drain_prefetch_queue(ctx_prefetch, device)
             cap_refined = cap_e
 
             # 2. Compute image + ref_frames RoPE once, and embed ref_frames once.
@@ -515,34 +550,44 @@ class MingDiTSpeedRunner:
 
         patches = transformer_options.get("patches", {})
         x_input = x_emb
-        for i, layer in enumerate(dit.noise_refiner):
-            x_emb = _run_joint_block(
-                layer,
-                x_emb,
-                None,
-                fc_x,
-                adaln_input,
-                timestep_zero_index=None,
-                transformer_options=transformer_options,
-                fuse_rms_mod_qkv=self.config.fuse_rms_mod_qkv,
-            )
-            if "noise_refiner" in patches:
-                for p in patches["noise_refiner"]:
-                    out = p(
-                        {
-                            "img": x_emb,
-                            "img_input": x_input,
-                            "txt": cap_refined,
-                            "pe": fc_x,
-                            "vec": adaln_input,
-                            "x": orig_x,
-                            "block_index": i,
-                            "transformer_options": transformer_options,
-                            "block_type": "noise_refiner",
-                        }
-                    )
-                    if "img" in out:
-                        x_emb = out["img"]
+        nr_prefetch = None
+        if self.config.vbar_prefetch and _model_prefetch is not None and len(dit.noise_refiner) > 0:
+            nr_opts = dict(transformer_options)
+            nr_opts["prefetch_dynamic_vbars"] = True
+            nr_prefetch = _model_prefetch.make_prefetch_queue(list(dit.noise_refiner), device, nr_opts)
+        try:
+            for i, layer in enumerate(dit.noise_refiner):
+                if nr_prefetch is not None:
+                    _model_prefetch.prefetch_queue_pop(nr_prefetch, device, layer, x_emb.dtype)
+                x_emb = _run_joint_block(
+                    layer,
+                    x_emb,
+                    None,
+                    fc_x,
+                    adaln_input,
+                    timestep_zero_index=None,
+                    transformer_options=transformer_options,
+                    fuse_rms_mod_qkv=self.config.fuse_rms_mod_qkv,
+                )
+                if "noise_refiner" in patches:
+                    for p in patches["noise_refiner"]:
+                        out = p(
+                            {
+                                "img": x_emb,
+                                "img_input": x_input,
+                                "txt": cap_refined,
+                                "pe": fc_x,
+                                "vec": adaln_input,
+                                "x": orig_x,
+                                "block_index": i,
+                                "transformer_options": transformer_options,
+                                "block_type": "noise_refiner",
+                            }
+                        )
+                        if "img" in out:
+                            x_emb = out["img"]
+        finally:
+            _drain_prefetch_queue(nr_prefetch, device)
 
         padded_full_embed = torch.cat((cap_refined, x_emb), dim=1)
         l_effective_cap_len = [padded_full_embed.shape[1] - img_len] * bsz
@@ -664,10 +709,30 @@ class MingDiTSpeedRunner:
             units = list(dit.layers) + [dit.final_layer]
             prefetch_queue = _model_prefetch.make_prefetch_queue(units, img.device, prefetch_opts)
 
+        # Lossless target-only tail pruning: unpatchify only reads target_tokens, discarding cap + ref_frames.
+        tail_slice: tuple[int, int] | None = None
+        if (
+            timestep_zero_index is None
+            and mask is None
+            and "double_block" not in patches
+            and len(dit.layers) >= 1
+            and len(set(cap_size)) == 1
+            and len(set(img_size)) == 1
+        ):
+            t_start = cap_size[0]
+            h_img, w_img = img_size[0]
+            p_h = p_w = dit.patch_size
+            target_tokens = (frames or 1) * (h_img // p_h) * (w_img // p_w)
+            t_end = t_start + target_tokens
+            if 0 <= t_start < t_end <= img.shape[1] and (t_start > 0 or t_end < img.shape[1]):
+                tail_slice = (t_start, t_end)
+
         override_attn = self.config.attention_mode != "checkpoint"
         skipped_tail = False
-        l0_before = img if use_fbcache else None
+        pruned_output = False
+        l0_before = (img[:, tail_slice[0]:tail_slice[1]] if tail_slice is not None else img) if use_fbcache else None
         l0_after = None
+        last_idx = len(dit.layers) - 1
 
         try:
             for i, layer in enumerate(dit.layers):
@@ -683,6 +748,7 @@ class MingDiTSpeedRunner:
                     self.config.sol_tau,
                     self._attn_cache,
                 )
+                layer_q_slice = tail_slice if i == last_idx else None
                 img = _run_joint_block(
                     layer,
                     img,
@@ -694,7 +760,10 @@ class MingDiTSpeedRunner:
                     fuse_rms_mod_qkv=self.config.fuse_rms_mod_qkv,
                     preferred_attention=pref_att,
                     override_attention=override_attn,
+                    query_slice=layer_q_slice,
                 )
+                if layer_q_slice is not None:
+                    pruned_output = True
                 if "double_block" in patches:
                     for p in patches["double_block"]:
                         out = p(
@@ -714,9 +783,9 @@ class MingDiTSpeedRunner:
                         if "txt" in out:
                             img[:, :cap_size[0]] = out["txt"]
 
-                # First-Block Residual Cache check right after layers[0].
+                # First-Block Residual Cache check right after layers[0] (target tokens only in edit mode).
                 if use_fbcache and i == 0:
-                    l0_after = img
+                    l0_after = img[:, tail_slice[0]:tail_slice[1]] if tail_slice is not None else img
                     l0_delta = l0_after - l0_before
                     protected_step = self._fb_state.step_index < 2 or sigma_val <= 0.18
                     if (
@@ -731,6 +800,7 @@ class MingDiTSpeedRunner:
                         ).item()
                         if rel_diff < self.config.fbcache_threshold:
                             img = l0_after + self._fb_state.tail_residual
+                            pruned_output = tail_slice is not None
                             self._fb_state.consecutive_skips += 1
                             self._fb_state.hits += 1
                             self.stats["fbcache_hits"] += 1
@@ -749,14 +819,15 @@ class MingDiTSpeedRunner:
 
             if prefetch_queue is not None:
                 _model_prefetch.prefetch_queue_pop(prefetch_queue, img.device, dit.final_layer, img.dtype)
+            if not pruned_output and tail_slice is not None:
+                img = img[:, tail_slice[0]:tail_slice[1]]
+                pruned_output = True
             img = dit.final_layer(img, adaln_input, timestep_zero_index=timestep_zero_index)
         finally:
-            if prefetch_queue is not None and len(prefetch_queue) > 0:
-                if len(prefetch_queue) > 2:
-                    del prefetch_queue[1:-1]
-                _model_prefetch.prefetch_queue_pop(prefetch_queue, img.device, None)
+            _drain_prefetch_queue(prefetch_queue, img.device)
 
-        img = dit.unpatchify(img, img_size, cap_size, return_tensor=x_is_tensor, frames=frames)[..., :h, :w]
+        unpatch_cap = [0] * len(cap_size) if pruned_output else cap_size
+        img = dit.unpatchify(img, img_size, unpatch_cap, return_tensor=x_is_tensor, frames=frames)[..., :h, :w]
         return -img
 
 

@@ -77,8 +77,9 @@ Download the official checkpoints from [Comfy-Org/Ming-Image](https://huggingfac
 
 ### Bundled Workflows
 - [workflows/ming_0_2_design_fast.json](workflows/ming_0_2_design_fast.json) — `0.2` Design workflow wired with `Optimize Ming-Image DiT` and the optimized `Load Ming-Image Text Encoder` (`1024×1024`, `12 steps`, `CFG 1.0`, `euler / simple`).
+- [workflows/ming_0_2_design_edit_fast.json](workflows/ming_0_2_design_edit_fast.json) — `0.2` Design Edit workflow with `Optimize Ming-Image DiT` (`sol_balanced`), auto aspect-ratio scaling (`1.0 MP`, step `16`), and **Text Encode Ming-Image Edit**.
 - [workflows/ming_design_w4a8_int8.json](workflows/ming_design_w4a8_int8.json) — Classic `0.1` Design generation workflow.
-- [workflows/ming_design_edit_w4a8_int8.json](workflows/ming_design_edit_w4a8_int8.json) — Reference-guided Design Edit workflow using **Text Encode Ming-Image Edit**.
+- [workflows/ming_design_edit_w4a8_int8.json](workflows/ming_design_edit_w4a8_int8.json) — Classic `0.1` Design Edit workflow using **Text Encode Ming-Image Edit**.
 
 ---
 

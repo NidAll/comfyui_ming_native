@@ -63,7 +63,9 @@
       },
       "widgets_values": [
         "ming_image_0.1_ling_mini_2.0_w4a8.safetensors",
-        "auto"
+        "auto",
+        "fast_quantized",
+        true
       ]
     },
     {
@@ -121,10 +123,14 @@
         {
           "name": "vae",
           "type": "VAE",
+          "shape": 7,
           "link": 10
         },
         {
-          "name": "image_1",
+          "label": "image_1",
+          "localized_name": "images.image_1",
+          "name": "images.image_1",
+          "shape": 7,
           "type": "IMAGE",
           "link": 11
         }

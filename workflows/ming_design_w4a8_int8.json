@@ -63,7 +63,9 @@
       },
       "widgets_values": [
         "ming_image_0.1_ling_mini_2.0_w4a8.safetensors",
-        "auto"
+        "auto",
+        "fast_quantized",
+        true
       ]
     },
     {

@@ -155,20 +155,34 @@ class MingNativeTextEncodeEdit(io.ComfyNode):
             category="model/conditioning/ming image",
             inputs=[
                 io.Clip.Input("clip"),
-                io.Vae.Input("vae", optional=True),
+                io.Vae.Input(
+                    "vae",
+                    optional=True,
+                    tooltip="Without a VAE the images only condition the text encoder through the vision tower.",
+                ),
                 io.String.Input("prompt", multiline=True, dynamic_prompts=True),
                 io.Autogrow.Input(
                     "images",
                     template=io.Autogrow.TemplateNames(io.Image.Input("image"), names=[f"image_{i}" for i in range(1, 9)], min=0),
+                    tooltip="Optional reference images, seen by the text encoder and appended to the latent sequence as clean frames. Later images are resized to the first one, and the sampled latent should match its size.",
                 ),
             ],
             outputs=[io.Conditioning.Output()],
         )
 
     @classmethod
-    def execute(cls, clip, prompt, images: io.Autogrow.Type, vae=None):
-        references = [images[name] for name in sorted(images, key=lambda key: int(key.rsplit("_", 1)[-1])) if images[name] is not None]
-        tokens = clip.tokenize(prompt, images=[image[:, :, :, :3] for image in references])
+    def execute(cls, clip, prompt, images: io.Autogrow.Type | None = None, vae=None, **kwargs):
+        merged = dict(images) if images else {}
+        for key, value in kwargs.items():
+            if key.startswith("image_") and value is not None:
+                merged.setdefault(key, value)
+
+        def _sort_key(name: str):
+            tail = name.rsplit("_", 1)[-1]
+            return (0, int(tail)) if tail.isdigit() else (1, name)
+
+        references = [merged[name][:, :, :, :3] for name in sorted(merged, key=_sort_key) if merged[name] is not None]
+        tokens = clip.tokenize(prompt, images=references)
         conditioning = clip.encode_from_tokens_scheduled(tokens)
         if vae is not None and references:
             height, width = references[0].shape[1:3]
