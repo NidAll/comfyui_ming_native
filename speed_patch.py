@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -78,9 +79,82 @@ def _make_override_attention(method: str, device: torch.device, tau: float = 0.5
     return None
 
 
-def _resolve_layer_attention(layer_idx: int, layer_att, attention_mode: str, skip_layers: set[int], device: torch.device, sol_tau: float, cache: dict):
+_AUTO_SOL_MIN_TOKENS = 5632       # sequence-length crossover where sol_attn beats dense ck_int8
+_AUTO_SOL_SDPA_MIN_TOKENS = 3584  # crossover where sol_attn beats BF16 SDPA on non-int8 checkpoints
+_AUTO_SOL_HIGH_TOKENS = 10240     # multi-ref edit / 2K+ regime: bump tau to max(sol_tau, 0.75)
+_AUTO_DENSE_FINAL_SIGMA = 0.25    # protect final ~2-3 detail/typography steps with dense attention
+
+
+def _resolve_auto_attention(
+    layer_idx: int,
+    layer_att,
+    seq_len: int,
+    sigma_val: float,
+    mask: torch.Tensor | None,
+    skip_layers: set[int],
+    device: torch.device,
+    sol_tau: float,
+    cache: dict,
+    *,
+    is_noise_refiner: bool = False,
+):
+    """Select the fastest safe attention backend per step/layer for attention_mode='auto'."""
+    if device.type != "cuda" or mask is not None:
+        return layer_att
+
+    if is_noise_refiner:
+        if seq_len < _AUTO_SOL_MIN_TOKENS:
+            return layer_att
+        key = ("int8", device)
+        if key not in cache:
+            cache[key] = _make_override_attention("comfy_kitchen_int8", device)
+        return cache[key] or layer_att
+
+    if layer_idx in skip_layers:
+        return layer_att
+
+    if 0.0 <= sigma_val <= _AUTO_DENSE_FINAL_SIGMA:
+        return layer_att
+
+    has_ck_int8 = getattr(layer_att, "method", None) == "comfy_kitchen_int8"
+    min_tokens = _AUTO_SOL_MIN_TOKENS if has_ck_int8 else _AUTO_SOL_SDPA_MIN_TOKENS
+    if seq_len < min_tokens:
+        return layer_att
+
+    tau = max(sol_tau, 0.75) if seq_len >= _AUTO_SOL_HIGH_TOKENS else sol_tau
+    key = ("sol", tau, device)
+    if key not in cache:
+        cache[key] = _make_override_attention("comfy_kitchen_sol", device, tau=tau)
+    return cache[key] or layer_att
+
+
+def _resolve_layer_attention(
+    layer_idx: int,
+    layer_att,
+    attention_mode: str,
+    skip_layers: set[int],
+    device: torch.device,
+    sol_tau: float,
+    cache: dict,
+    *,
+    seq_len: int = 0,
+    sigma_val: float = -1.0,
+    mask: torch.Tensor | None = None,
+):
     if attention_mode == "checkpoint":
         return layer_att
+    if attention_mode == "auto":
+        return _resolve_auto_attention(
+            layer_idx,
+            layer_att,
+            seq_len,
+            sigma_val,
+            mask,
+            skip_layers,
+            device,
+            sol_tau,
+            cache,
+        )
     if attention_mode == "sdpa":
         return None
     if attention_mode == "sol_balanced":
@@ -139,6 +213,41 @@ def _can_fuse_rms_mod_qkv(block, x: torch.Tensor, timestep_zero_index) -> bool:
     return True
 
 
+def _can_fuse_rms_mod_ffn(block, x: torch.Tensor, timestep_zero_index) -> bool:
+    if timestep_zero_index is not None or not block.modulation:
+        return False
+    if x.shape[0] != 1 or x.device.type != "cuda" or comfy.model_management.in_training:
+        return False
+    if not hasattr(comfy.ops, "linear_input_act"):
+        return False
+    ff = getattr(block, "feed_forward", None)
+    if ff is None or getattr(ff, "comfy_force_forward", False):
+        return False
+    for proj in (getattr(ff, "w1", None), getattr(ff, "w3", None)):
+        if proj is None:
+            return False
+        weight = getattr(proj, "weight", None)
+        if not isinstance(weight, QuantizedTensor) or weight._layout_cls != "TensorWiseINT8Layout":
+            return False
+        if (
+            getattr(proj, "_full_precision_mm", False)
+            or getattr(proj, "comfy_force_forward", False)
+            or getattr(proj, "comfy_force_cast_weights", False)
+            or len(getattr(proj, "weight_function", ())) > 0
+            or len(getattr(proj, "bias_function", ())) > 0
+        ):
+            return False
+    norm1 = getattr(block, "ffn_norm1", None)
+    if norm1 is None or (
+        getattr(norm1, "comfy_force_forward", False)
+        or getattr(norm1, "comfy_force_cast_weights", False)
+        or len(getattr(norm1, "weight_function", ())) > 0
+        or getattr(norm1, "weight_lowvram_function", None) is not None
+    ):
+        return False
+    return True
+
+
 _SPEED_PATCH_KEY = "ming_native_speed_patch"
 
 
@@ -185,7 +294,8 @@ def _run_joint_block(
         transformer_options = {}
 
     use_fused_qkv = fuse_rms_mod_qkv and _can_fuse_rms_mod_qkv(block, x, timestep_zero_index)
-    if not use_fused_qkv and not override_attention and query_slice is None:
+    use_fused_ffn = fuse_rms_mod_qkv and _can_fuse_rms_mod_ffn(block, x, timestep_zero_index)
+    if not use_fused_qkv and not use_fused_ffn and not override_attention and query_slice is None:
         return block(
             x,
             x_mask,
@@ -197,8 +307,9 @@ def _run_joint_block(
 
     attn = block.attention
     pref_att = preferred_attention if override_attention else getattr(attn, "comfy_attention", None)
-    if query_slice is not None and pref_att is not None and getattr(pref_att, "method", None) in ("comfy_kitchen_sol", "comfy_kitchen_int8"):
-        # Asymmetric Q < KV lengths (final-layer target-only pruning) use SDPA/FlashAttention.
+    if query_slice is not None and pref_att is not None and getattr(pref_att, "method", None) == "comfy_kitchen_sol":
+        # Asymmetric Q < KV lengths (final-layer target-only pruning) are unsupported by sol_attn;
+        # comfy_kitchen_int8 natively supports unequal non-causal Q/K sequence lengths.
         pref_att = None
 
     def _run_attention_from_qkv(qkv_out: torch.Tensor) -> torch.Tensor:
@@ -228,12 +339,28 @@ def _run_joint_block(
             q_scale, _, q_offload = comfy.ops.cast_bias_weight(attn.q_norm, xq, offloadable=True)
             k_scale, _, k_offload = comfy.ops.cast_bias_weight(attn.k_norm, xk, offloadable=True)
             epsilon = attn.q_norm.eps if attn.q_norm.eps is not None else torch.finfo(torch.float32).eps
+            use_inplace = (
+                not torch.is_grad_enabled()
+                and not xq.requires_grad
+                and not xk.requires_grad
+                and not freqs_q.requires_grad
+                and not freqs_cis.requires_grad
+            )
+            q_s = q_scale.detach() if use_inplace and q_scale.requires_grad else q_scale
+            k_s = k_scale.detach() if use_inplace and k_scale.requires_grad else k_scale
             try:
                 if query_slice is None and attn.n_local_heads == attn.n_local_kv_heads:
-                    xq, xk = _ck.rms_rope(xq, xk, freqs_cis, q_scale, k_scale, epsilon)
+                    if use_inplace and hasattr(_ck, "rms_rope_"):
+                        xq, xk = _ck.rms_rope_(xq, xk, freqs_cis, q_s, k_s, epsilon)
+                    else:
+                        xq, xk = _ck.rms_rope(xq, xk, freqs_cis, q_scale, k_scale, epsilon)
                 else:
-                    xq = _ck.rms_rope1(xq, freqs_q, q_scale, epsilon)
-                    xk = _ck.rms_rope1(xk, freqs_cis, k_scale, epsilon)
+                    if use_inplace and hasattr(_ck, "rms_rope1_"):
+                        xq = _ck.rms_rope1_(xq, freqs_q, q_s, epsilon)
+                        xk = _ck.rms_rope1_(xk, freqs_cis, k_s, epsilon)
+                    else:
+                        xq = _ck.rms_rope1(xq, freqs_q, q_scale, epsilon)
+                        xk = _ck.rms_rope1(xk, freqs_cis, k_scale, epsilon)
             finally:
                 comfy.ops.uncast_bias_weight(attn.q_norm, q_scale, None, q_offload)
                 comfy.ops.uncast_bias_weight(attn.k_norm, k_scale, None, k_offload)
@@ -286,15 +413,21 @@ def _run_joint_block(
             block.attention_norm2(clamp_fp16(attn_out)),
             timestep_zero_index=timestep_zero_index,
         )
+        if use_fused_ffn:
+            with comfy.ops.CastBiasWeightContext(block.ffn_norm1, x_out, offloadable=True) as (ffn_norm_w, _):
+                w_eff_mlp = (ffn_norm_w * (1.0 + scale_mlp.squeeze(0))).to(x_out.dtype)
+            ffn_eps = block.ffn_norm1.eps if block.ffn_norm1.eps is not None else 1e-5
+            ff = block.feed_forward
+            x1 = comfy.ops.linear_input_act(ff.w1, x_out, "rms_norm", w_eff_mlp, ffn_eps)
+            x3 = comfy.ops.linear_input_act(ff.w3, x_out, "rms_norm", w_eff_mlp, ffn_eps)
+            ff_out = ff.w2(ff._forward_silu_gating(x1, x3))
+        else:
+            ff_out = block.feed_forward(
+                modulate(block.ffn_norm1(x_out), scale_mlp, timestep_zero_index=timestep_zero_index)
+            )
         x_out = x_out + apply_gate(
             gate_mlp.unsqueeze(1).tanh(),
-            block.ffn_norm2(
-                clamp_fp16(
-                    block.feed_forward(
-                        modulate(block.ffn_norm1(x_out), scale_mlp, timestep_zero_index=timestep_zero_index)
-                    )
-                )
-            ),
+            block.ffn_norm2(clamp_fp16(ff_out)),
             timestep_zero_index=timestep_zero_index,
         )
         return x_out
@@ -321,9 +454,35 @@ def _list_matches(la: list[torch.Tensor], lb: list[torch.Tensor]) -> bool:
     return all(_tensor_matches(a, b) for a, b in zip(la, lb))
 
 
+def _make_tensor_tag(t: torch.Tensor | None):
+    if t is None:
+        return None
+    ver = None if t.is_inference() else t._version
+    return (weakref.ref(t), ver)
+
+
+def _tensor_matches_fast(tag, saved: torch.Tensor | None, cur: torch.Tensor | None) -> bool:
+    if cur is None or saved is None:
+        return cur is saved
+    if tag is not None:
+        ref, ver = tag
+        if ref() is cur and (ver is None or (not cur.is_inference() and cur._version == ver)):
+            return True
+    return _tensor_matches(saved, cur)
+
+
+def _list_matches_fast(tags: list, saved: list[torch.Tensor], cur: list[torch.Tensor]) -> bool:
+    if len(saved) != len(cur):
+        return False
+    return all(_tensor_matches_fast(tg, a, b) for tg, a, b in zip(tags, saved, cur))
+
+
 @dataclass
 class _StaticCondEntry:
     shape_key: tuple
+    cap_tag: Any
+    direct_tag: Any
+    refs_tags: list[Any]
     cap_in: torch.Tensor
     direct_in: torch.Tensor | None
     refs_in: list[torch.Tensor]
@@ -403,9 +562,9 @@ class MingDiTSpeedRunner:
         for i, entry in enumerate(self._cond_cache):
             if (
                 entry.shape_key == shape_key
-                and _tensor_matches(entry.cap_in, cap_feats)
-                and _tensor_matches(entry.direct_in, direct_context)
-                and _list_matches(entry.refs_in, ref_frames)
+                and _tensor_matches_fast(entry.cap_tag, entry.cap_in, cap_feats)
+                and _tensor_matches_fast(entry.direct_tag, entry.direct_in, direct_context)
+                and _list_matches_fast(entry.refs_tags, entry.refs_in, ref_frames)
             ):
                 if i != 0:
                     self._cond_cache.insert(0, self._cond_cache.pop(i))
@@ -427,6 +586,7 @@ class MingDiTSpeedRunner:
         direct_context: torch.Tensor | None,
         ref_frames: list[torch.Tensor],
         transformer_options: dict,
+        shared_prefetch_queue=None,
     ):
         bsz = x.shape[0]
         orig_x = x
@@ -527,6 +687,9 @@ class MingDiTSpeedRunner:
             self._store_static_cond(
                 _StaticCondEntry(
                     shape_key=shape_key,
+                    cap_tag=_make_tensor_tag(cap_feats),
+                    direct_tag=_make_tensor_tag(direct_context),
+                    refs_tags=[_make_tensor_tag(r) for r in ref_frames],
                     cap_in=cap_feats.detach().clone(),
                     direct_in=direct_context.detach().clone() if direct_context is not None else None,
                     refs_in=[r.detach().clone() for r in ref_frames],
@@ -550,15 +713,34 @@ class MingDiTSpeedRunner:
 
         patches = transformer_options.get("patches", {})
         x_input = x_emb
-        nr_prefetch = None
-        if self.config.vbar_prefetch and _model_prefetch is not None and len(dit.noise_refiner) > 0:
+        own_nr_prefetch = False
+        nr_prefetch = shared_prefetch_queue
+        if nr_prefetch is None and self.config.vbar_prefetch and _model_prefetch is not None and len(dit.noise_refiner) > 0:
             nr_opts = dict(transformer_options)
             nr_opts["prefetch_dynamic_vbars"] = True
             nr_prefetch = _model_prefetch.make_prefetch_queue(list(dit.noise_refiner), device, nr_opts)
+            own_nr_prefetch = True
         try:
             for i, layer in enumerate(dit.noise_refiner):
                 if nr_prefetch is not None:
                     _model_prefetch.prefetch_queue_pop(nr_prefetch, device, layer, x_emb.dtype)
+                nr_att = None
+                nr_override = False
+                if self.config.attention_mode == "auto":
+                    layer_att = getattr(layer.attention, "comfy_attention", None)
+                    nr_att = _resolve_auto_attention(
+                        i,
+                        layer_att,
+                        x_emb.shape[1],
+                        -1.0,
+                        None,
+                        self.config.skip_layers,
+                        device,
+                        self.config.sol_tau,
+                        self._attn_cache,
+                        is_noise_refiner=True,
+                    )
+                    nr_override = nr_att is not layer_att
                 x_emb = _run_joint_block(
                     layer,
                     x_emb,
@@ -568,6 +750,8 @@ class MingDiTSpeedRunner:
                     timestep_zero_index=None,
                     transformer_options=transformer_options,
                     fuse_rms_mod_qkv=self.config.fuse_rms_mod_qkv,
+                    preferred_attention=nr_att,
+                    override_attention=nr_override,
                 )
                 if "noise_refiner" in patches:
                     for p in patches["noise_refiner"]:
@@ -587,7 +771,8 @@ class MingDiTSpeedRunner:
                         if "img" in out:
                             x_emb = out["img"]
         finally:
-            _drain_prefetch_queue(nr_prefetch, device)
+            if own_nr_prefetch:
+                _drain_prefetch_queue(nr_prefetch, device)
 
         padded_full_embed = torch.cat((cap_refined, x_emb), dim=1)
         l_effective_cap_len = [padded_full_embed.shape[1] - img_len] * bsz
@@ -656,98 +841,127 @@ class MingDiTSpeedRunner:
             and "context_refiner" not in patches
         )
 
-        if can_cache_cond:
-            img, mask, img_size, cap_size, freqs_cis, timestep_zero_index = self._patchify_and_embed_cached(
-                dit, x, cap_feats, cap_mask, adaln_input, direct_context, ref_frames, transformer_options
-            )
-        else:
-            img, mask, img_size, cap_size, freqs_cis, timestep_zero_index = dit.patchify_and_embed(
-                x,
-                cap_feats,
-                cap_mask,
-                adaln_input,
-                num_tokens,
-                ref_latents=ref_latents,
-                ref_contexts=ref_contexts,
-                siglip_feats=siglip_feats,
-                direct_context=direct_context,
-                ref_frames=ref_frames,
-                transformer_options=transformer_options,
-            )
-        freqs_cis = freqs_cis.to(img.device)
-
-        transformer_options["total_blocks"] = len(dit.layers)
-        transformer_options["block_type"] = "double"
-        img_input = img
-
-        # Determine FBCache eligibility for this step.
-        use_fbcache = (
-            self.config.fbcache_threshold > 0.0
-            and img.shape[0] == 1
-            and "double_block" not in patches
-            and len(dit.layers) >= 4
-            and not comfy.model_management.in_training
-        )
-        sigma_val = float(timesteps.reshape(-1)[0].item()) if use_fbcache else -1.0
-        fb_shape_key = (tuple(img.shape), img.dtype, img.device, cap_size[0], self._patch_state_key)
-        if use_fbcache:
-            if (
-                self._fb_state.shape_key != fb_shape_key
-                or (self._fb_state.last_sigma >= 0.0 and sigma_val >= self._fb_state.last_sigma - 1e-6)
-            ):
-                self._fb_state.reset()
-                self._fb_state.shape_key = fb_shape_key
-            self._fb_state.last_sigma = sigma_val
-
-        # Wire ComfyUI VBAR async lookahead over the main 30-block loop + final_layer.
+        # Build one continuous VBAR lookahead queue spanning noise_refiner -> layers -> final_layer
+        # when static cond caching is active, avoiding a cold PCIe stall before layers[0] on every step.
         # Note: we intentionally omit aimdo malloc_graph recording here because custom attention
         # backends (e.g. sol_attn) and optional FBCache state allocate outside strict per-block scopes.
         prefetch_queue = None
-        if self.config.vbar_prefetch and _model_prefetch is not None:
+        prefetch_device = x.device
+        if can_cache_cond and self.config.vbar_prefetch and _model_prefetch is not None:
             prefetch_opts = dict(transformer_options)
             prefetch_opts["prefetch_dynamic_vbars"] = True
-            units = list(dit.layers) + [dit.final_layer]
-            prefetch_queue = _model_prefetch.make_prefetch_queue(units, img.device, prefetch_opts)
-
-        # Lossless target-only tail pruning: unpatchify only reads target_tokens, discarding cap + ref_frames.
-        tail_slice: tuple[int, int] | None = None
-        if (
-            timestep_zero_index is None
-            and mask is None
-            and "double_block" not in patches
-            and len(dit.layers) >= 1
-            and len(set(cap_size)) == 1
-            and len(set(img_size)) == 1
-        ):
-            t_start = cap_size[0]
-            h_img, w_img = img_size[0]
-            p_h = p_w = dit.patch_size
-            target_tokens = (frames or 1) * (h_img // p_h) * (w_img // p_w)
-            t_end = t_start + target_tokens
-            if 0 <= t_start < t_end <= img.shape[1] and (t_start > 0 or t_end < img.shape[1]):
-                tail_slice = (t_start, t_end)
-
-        override_attn = self.config.attention_mode != "checkpoint"
-        skipped_tail = False
-        pruned_output = False
-        l0_before = (img[:, tail_slice[0]:tail_slice[1]] if tail_slice is not None else img) if use_fbcache else None
-        l0_after = None
-        last_idx = len(dit.layers) - 1
+            units = list(dit.noise_refiner) + list(dit.layers) + [dit.final_layer]
+            prefetch_queue = _model_prefetch.make_prefetch_queue(units, prefetch_device, prefetch_opts)
 
         try:
+            if can_cache_cond:
+                img, mask, img_size, cap_size, freqs_cis, timestep_zero_index = self._patchify_and_embed_cached(
+                    dit,
+                    x,
+                    cap_feats,
+                    cap_mask,
+                    adaln_input,
+                    direct_context,
+                    ref_frames,
+                    transformer_options,
+                    shared_prefetch_queue=prefetch_queue,
+                )
+            else:
+                img, mask, img_size, cap_size, freqs_cis, timestep_zero_index = dit.patchify_and_embed(
+                    x,
+                    cap_feats,
+                    cap_mask,
+                    adaln_input,
+                    num_tokens,
+                    ref_latents=ref_latents,
+                    ref_contexts=ref_contexts,
+                    siglip_feats=siglip_feats,
+                    direct_context=direct_context,
+                    ref_frames=ref_frames,
+                    transformer_options=transformer_options,
+                )
+                if self.config.vbar_prefetch and _model_prefetch is not None:
+                    prefetch_opts = dict(transformer_options)
+                    prefetch_opts["prefetch_dynamic_vbars"] = True
+                    prefetch_device = img.device
+                    units = list(dit.layers) + [dit.final_layer]
+                    prefetch_queue = _model_prefetch.make_prefetch_queue(units, prefetch_device, prefetch_opts)
+            freqs_cis = freqs_cis.to(img.device)
+
+            transformer_options["total_blocks"] = len(dit.layers)
+            transformer_options["block_type"] = "double"
+            img_input = img
+
+            # Determine FBCache eligibility and whether auto attention needs sigma (avoiding GPU sync on short T2I).
+            use_fbcache = (
+                self.config.fbcache_threshold > 0.0
+                and img.shape[0] == 1
+                and "double_block" not in patches
+                and len(dit.layers) >= 4
+                and not comfy.model_management.in_training
+            )
+            seq_len = img.shape[1]
+            auto_needs_sigma = False
+            if self.config.attention_mode == "auto" and img.device.type == "cuda" and mask is None:
+                if seq_len >= _AUTO_SOL_MIN_TOKENS:
+                    auto_needs_sigma = True
+                elif seq_len >= _AUTO_SOL_SDPA_MIN_TOKENS and len(dit.layers) > 0:
+                    probe_att = getattr(dit.layers[0].attention, "comfy_attention", None)
+                    auto_needs_sigma = getattr(probe_att, "method", None) != "comfy_kitchen_int8"
+            sigma_val = float(timesteps.reshape(-1)[0].item()) if (use_fbcache or auto_needs_sigma) else -1.0
+            fb_shape_key = (tuple(img.shape), img.dtype, img.device, cap_size[0], self._patch_state_key)
+            if use_fbcache:
+                if (
+                    self._fb_state.shape_key != fb_shape_key
+                    or (self._fb_state.last_sigma >= 0.0 and sigma_val >= self._fb_state.last_sigma - 1e-6)
+                ):
+                    self._fb_state.reset()
+                    self._fb_state.shape_key = fb_shape_key
+                self._fb_state.last_sigma = sigma_val
+
+            # Lossless target-only tail pruning: unpatchify only reads target_tokens, discarding cap + ref_frames.
+            tail_slice: tuple[int, int] | None = None
+            if (
+                timestep_zero_index is None
+                and mask is None
+                and "double_block" not in patches
+                and len(dit.layers) >= 1
+                and len(set(cap_size)) == 1
+                and len(set(img_size)) == 1
+            ):
+                t_start = cap_size[0]
+                h_img, w_img = img_size[0]
+                p_h = p_w = dit.patch_size
+                target_tokens = (frames or 1) * (h_img // p_h) * (w_img // p_w)
+                t_end = t_start + target_tokens
+                if 0 <= t_start < t_end <= img.shape[1] and (t_start > 0 or t_end < img.shape[1]):
+                    tail_slice = (t_start, t_end)
+
+            override_attn = self.config.attention_mode != "checkpoint"
+            skipped_tail = False
+            pruned_output = False
+            l0_before = (img[:, tail_slice[0]:tail_slice[1]] if tail_slice is not None else img) if use_fbcache else None
+            l0_after = None
+            last_idx = len(dit.layers) - 1
+
             for i, layer in enumerate(dit.layers):
                 transformer_options["block_index"] = i
                 if prefetch_queue is not None:
                     _model_prefetch.prefetch_queue_pop(prefetch_queue, img.device, layer, img.dtype)
+                layer_att = getattr(layer.attention, "comfy_attention", None)
                 pref_att = _resolve_layer_attention(
                     i,
-                    getattr(layer.attention, "comfy_attention", None),
+                    layer_att,
                     self.config.attention_mode,
                     self.config.skip_layers,
                     img.device,
                     self.config.sol_tau,
                     self._attn_cache,
+                    seq_len=seq_len,
+                    sigma_val=sigma_val,
+                    mask=mask,
                 )
+                layer_override = (pref_att is not layer_att) if self.config.attention_mode == "auto" else override_attn
                 layer_q_slice = tail_slice if i == last_idx else None
                 img = _run_joint_block(
                     layer,
@@ -759,7 +973,7 @@ class MingDiTSpeedRunner:
                     transformer_options=transformer_options,
                     fuse_rms_mod_qkv=self.config.fuse_rms_mod_qkv,
                     preferred_attention=pref_att,
-                    override_attention=override_attn,
+                    override_attention=layer_override,
                     query_slice=layer_q_slice,
                 )
                 if layer_q_slice is not None:
@@ -824,7 +1038,7 @@ class MingDiTSpeedRunner:
                 pruned_output = True
             img = dit.final_layer(img, adaln_input, timestep_zero_index=timestep_zero_index)
         finally:
-            _drain_prefetch_queue(prefetch_queue, img.device)
+            _drain_prefetch_queue(prefetch_queue, prefetch_device)
 
         unpatch_cap = [0] * len(cap_size) if pruned_output else cap_size
         img = dit.unpatchify(img, img_size, unpatch_cap, return_tensor=x_is_tensor, frames=frames)[..., :h, :w]

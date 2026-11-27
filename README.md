@@ -34,7 +34,8 @@ Upstream ComfyUI's Ming text encoder initializes `mixed_precision_ops(..., full_
 
 - **Native CUDA W4A8 / INT8 Tensor Core GEMMs (`compute_mode="fast_quantized"`):**
   - Runs `comfy_kitchen`'s native `w4a8_int8_linear` and `int8_linear` directly on packed weights without materializing full BF16/FP32 expert banks (**~3.5× faster** W4A8 MoE layers, **~2.7× faster** 28-layer INT8 ConvRot `connector`, and **~6× lower** peak MoE working memory, with cosine similarity `> 0.9998`).
-  - **Bit-exact fused SwiGLU (`input_act="swiglu"`):** Fuses SwiGLU directly into MoE `down_proj`'s activation quantizer (`max_diff = 0.00000`).
+  - **In-place MMA-packed W4A8 MoE (`comfy_gemv_optimized`) & hoisted routing scaling:** Packs resident VBAR W4A8 expert banks in-place into 16-row slabs with a cached `decode_lut` for fast small-M `w4a8_packed_linear` dispatch, and hoists FP32 routing weight scaling out of the per-expert loop.
+  - **Fused Connector & dense MLP blocks (`MingConnectorBlock`):** Fuses `post_attention_layernorm` -> `CombinedLinear(gate, up)` -> `SwiGLU` -> `down_proj` and folds `+ residual` into the native INT8 GEMM epilogue across all 28 connector layers, Thinker layer 0, `BailingAttention.dense`, and `shared_experts`.
   - **Pre-extracted expert bank views:** Eliminates per-expert `dataclasses.fields()` reflection and `QuantizedTensor` wrapper overhead inside the MoE routing loop.
   - **Selective active-expert transfer:** When an expert bank resides in plain host memory (non-VBAR) and `<75%` of experts are routed, transfers only the active expert slices.
   - Keep `compute_mode="full_precision_mm"` selectable anytime for exact upstream dequantized parity.
@@ -46,9 +47,9 @@ Upstream ComfyUI's Ming text encoder initializes `mixed_precision_ops(..., full_
 
 Place between **Load Diffusion Model (`UNETLoader`)** and **KSampler** (works non-destructively via a cloned `ModelPatcher` on both upstream `comfy.model_base.MingImage` and the fallback `MingNextDiT`):
 
-- **`vbar_prefetch=True`:** Wires `comfy.model_prefetch` async VBAR lookahead across all 30 DiT blocks and `final_layer` (not yet wired in upstream `comfy/ldm/lumina/model.py`).
-- **`cache_static_cond=True`:** Exact lossless cross-step caching of `cap_embedder`, both 3840-dim `context_refiner` blocks, RoPE embeddings, and Edit `ref_frames` projections — skips 2 full transformer blocks on steps `2..N` with automatic invalidation on prompt, reference, or resolution changes (`cos = 0.999999`).
-- **`fuse_rms_mod_qkv=True`:** Folds `(1 + scale_msa)` into `attention_norm1.weight` and dispatches fused `comfy.ops.linear_input_act(qkv, x, "rms_norm", w_eff, eps)` on INT8 ConvRot `qkv` (LoRA- and VBAR-safe), eliminating the intermediate normalized activation buffer.
+- **`vbar_prefetch=True`:** Wires one continuous `comfy.model_prefetch` async VBAR lookahead queue across `noise_refiner`, all 30 DiT blocks, and `final_layer` (eliminating the cold transfer boundary before `layers[0]`).
+- **`cache_static_cond=True`:** Exact lossless cross-step caching of `cap_embedder`, both 3840-dim `context_refiner` blocks, RoPE embeddings, and Edit `ref_frames` projections — skips 2 full transformer blocks on steps `2..N` with zero-sync object/version fast-hits and automatic invalidation on prompt, reference, or resolution changes (`cos = 0.999999`).
+- **`fuse_rms_mod_qkv=True` & in-place RoPE:** Folds `(1 + scale_msa)` into `attention_norm1.weight` for INT8 ConvRot `qkv` and `(1 + scale_mlp)` into `ffn_norm1.weight` for INT8 ConvRot `w1`/`w3` (LoRA- and VBAR-safe), uses in-place `rms_rope_` / `rms_rope1_` on inference passes, and keeps `comfy_kitchen_int8` enabled on `layers[29]` target-only tail pruning.
 - **`attention_mode` + `sol_tau` + `skip_layers`:** Runtime per-layer attention dispatcher (see table below).
 - **`fbcache_threshold` (default `0.0` / off):** Opt-in Ming First-Block Residual Cache. Protects the first 2 and last 2 denoising steps (`sigma <= 0.18`) and caps consecutive skips to 1, allowing redundant middle steps (`layers[1..29]`) to reuse cached residuals (`0.09–0.14` for extra speed).
 
@@ -56,7 +57,8 @@ Place between **Load Diffusion Model (`UNETLoader`)** and **KSampler** (works no
 
 | Mode | Behavior | Best For |
 | --- | --- | --- |
-| `checkpoint` *(default)* | Preserves the checkpoint's baked `comfy_attention.config` (`ck_int8` on 27 layers, SDPA on `16,17,18`). | Maximum fidelity, exact upstream parity, or smaller resolutions (`≤ 768px`). |
+| `checkpoint` *(default)* | Preserves the checkpoint's baked `comfy_attention.config` (`ck_int8` on 27 layers, SDPA on `16,17,18`). | Maximum fidelity, exact upstream parity, or 1 MP T2I where dense `ck_int8` is already fastest. |
+| `auto` | Dynamically picks dense `checkpoint` (`ck_int8`) below `5632` tokens (`3584` on non-INT8 checkpoints), switches non-`skip_layers` to `sol_attn` (`tau=sol_tau`, bumping to `>= 0.75` at `>= 10240` tokens) and `noise_refiner` to dense `ck_int8` on longer sequences, and reverts to dense `checkpoint` on final detail steps (`sigma <= 0.25`). | **Set-and-forget single setting** across 1 MP T2I, 2 MP T2I, and multi-reference Edit workflows. |
 | `sol_balanced` | Runs `comfy_kitchen.sol_attn` (`sol_tau`, default `0.50`) on safe middle layers while protecting `skip_layers` (default `0,1,16,17,18,28,29`) on checkpoint attention (`ck_int8`/SDPA). | **Recommended sweet spot at `1024×1024+` and Edit workflows** — **2.3×–3.0× faster** attention than `ck_int8` while keeping layout and typography crisp. |
 | `sol_fast` | Runs `sol_attn` (`tau = max(sol_tau, 1.0)`) on all 27 non-sensitive layers (skipping only `16,17,18`). | Fast high-resolution or multi-reference drafting. |
 | `sol_all` | Forces `sol_attn` across all 30 layers. | Maximum attention throughput previews. |

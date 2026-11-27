@@ -584,6 +584,188 @@ class MingNativeTests(unittest.TestCase):
                 fast_v = _run_vision_fast(vision, pixels, grid_thw, vbar_prefetch=False)
                 self.assertTrue(torch.allclose(ref_v, fast_v, atol=1e-5, rtol=1e-5))
 
+    def test_connector_block_fused_mlp_and_gemv_flag_parity(self):
+        from comfy.text_encoders.llama import TransformerBlock, precompute_freqs_cis
+        from comfy.ldm.modules.attention import optimized_attention_for_device
+        from comfyui_ming_native.ming_text import MingConnectorBlock, MingConnectorConfig
+
+        torch.manual_seed(23)
+        cfg = MingConnectorConfig(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+        )
+        ref = TransformerBlock(cfg, index=0, device="cpu", dtype=torch.float32, ops=comfy.ops.manual_cast)
+        fast = MingConnectorBlock(cfg, index=0, device="cpu", dtype=torch.float32, ops=comfy.ops.manual_cast)
+        for p in ref.parameters():
+            p.data.uniform_(-0.02, 0.02)
+        fast.load_state_dict(ref.state_dict(), strict=True)
+
+        x = torch.randn(1, 8, 64)
+        pos = torch.arange(8).unsqueeze(0)
+        freqs = precompute_freqs_cis(cfg.head_dim, pos, cfg.rope_theta, device=x.device)
+        opt_attn = optimized_attention_for_device(x.device, mask=False, small_input=True)
+        with torch.no_grad():
+            out_ref, _ = ref(x.clone(), attention_mask=None, freqs_cis=freqs, optimized_attention=opt_attn)
+            out_fast, _ = fast(x.clone(), attention_mask=None, freqs_cis=freqs, optimized_attention=opt_attn, residual_scale=None)
+        self.assertTrue(torch.allclose(out_ref, out_fast, atol=1e-5, rtol=1e-5))
+
+        # comfy_gemv_optimized enabled only on fast_quantized auto/quantized MoE banks
+        self.assertTrue(ming_operations({}, torch.float16, "auto", "fast_quantized").MoEExperts.comfy_gemv_optimized)
+        self.assertTrue(ming_operations({}, torch.float16, "quantized", "fast_quantized").MoEExperts.comfy_gemv_optimized)
+        self.assertFalse(ming_operations({}, torch.float16, "low_memory", "fast_quantized").MoEExperts.comfy_gemv_optimized)
+        self.assertFalse(ming_operations({}, torch.float16, "full_bank", "fast_quantized").MoEExperts.comfy_gemv_optimized)
+        self.assertFalse(ming_operations({}, torch.float16, "auto", "full_precision_mm").MoEExperts.comfy_gemv_optimized)
+
+    def test_static_cond_version_invalidation_and_unified_prefetch_queue(self):
+        from unittest import mock
+        from comfyui_ming_native import speed_patch as sp
+
+        torch.manual_seed(29)
+        model = MingNextDiT(
+            patch_size=2, in_channels=16, dim=384, n_layers=2, n_refiner_layers=1,
+            n_heads=3, n_kv_heads=3, ffn_dim_multiplier=1.0, cap_feat_dim=64,
+            axes_dims=[32, 48, 48], axes_lens=[128, 128, 128], qk_norm=True,
+            z_image_modulation=True, time_scale=1000.0,
+            operations=comfy.ops.manual_cast, device="cpu", dtype=torch.float32,
+        )
+        for p in model.parameters():
+            p.data.uniform_(-0.01, 0.01)
+
+        x = torch.randn(1, 16, 1, 8, 8)
+        cap = torch.randn(1, 4, 64)
+        direct = torch.randn(1, 3, 384)
+        runner = MingDiTSpeedRunner(MingSpeedConfig(vbar_prefetch=False, cache_static_cond=True, fuse_rms_mod_qkv=False))
+        opts = {"wrappers": {comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL: {"ming_speed": [runner]}}}
+
+        # 1. Same tensor object hits fast tag path; in-place mutation bumps _version and invalidates cleanly
+        out1 = model(x, torch.tensor([0.8]), cap, 4, direct_context=direct, transformer_options=dict(opts))
+        out2 = model(x, torch.tensor([0.8]), cap, 4, direct_context=direct, transformer_options=dict(opts))
+        self.assertTrue(torch.allclose(out1, out2, atol=1e-6, rtol=1e-6))
+        self.assertEqual(runner.stats["cond_cache_hits"], 1)
+
+        cap.add_(0.5)
+        out_mut = model(x, torch.tensor([0.8]), cap, 4, direct_context=direct, transformer_options=dict(opts))
+        ref_mut = model(x, torch.tensor([0.8]), cap, 4, direct_context=direct)
+        self.assertEqual(runner.stats["cond_cache_misses"], 2)
+        self.assertTrue(torch.allclose(out_mut, ref_mut, atol=1e-5, rtol=1e-5))
+
+        # 1b. Works cleanly under torch.inference_mode() (ComfyUI sampler context where _version is unavailable)
+        inf_runner = MingDiTSpeedRunner(MingSpeedConfig(vbar_prefetch=False, cache_static_cond=True, fuse_rms_mod_qkv=False))
+        inf_opts = {"wrappers": {comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL: {"ming_speed": [inf_runner]}}}
+        with torch.inference_mode():
+            x_inf = torch.randn(1, 16, 1, 8, 8)
+            cap_inf = torch.randn(1, 4, 64)
+            direct_inf = torch.randn(1, 3, 384)
+            out_inf1 = model(x_inf, torch.tensor([0.8]), cap_inf, 4, direct_context=direct_inf, transformer_options=dict(inf_opts))
+            out_inf2 = model(x_inf, torch.tensor([0.8]), cap_inf, 4, direct_context=direct_inf, transformer_options=dict(inf_opts))
+        self.assertTrue(torch.allclose(out_inf1, out_inf2, atol=1e-6, rtol=1e-6))
+        self.assertEqual(inf_runner.stats["cond_cache_misses"], 1)
+        self.assertEqual(inf_runner.stats["cond_cache_hits"], 1)
+
+        # 2. Unified VBAR prefetch queue spans noise_refiner -> layers -> final_layer on cache hits
+        created_queues = []
+        popped_modules = []
+
+        class FakePrefetch:
+            @staticmethod
+            def make_prefetch_queue(units, device, opts):
+                created_queues.append(list(units))
+                return [None] + list(units) + [None]
+
+            @staticmethod
+            def prefetch_queue_pop(queue, device, module, dtype=None):
+                if module is not None:
+                    popped_modules.append(module)
+                if len(queue) > 0:
+                    queue.pop(0)
+
+        vbar_runner = MingDiTSpeedRunner(MingSpeedConfig(vbar_prefetch=True, cache_static_cond=True, fuse_rms_mod_qkv=False))
+        vbar_opts = {"wrappers": {comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL: {"ming_speed": [vbar_runner]}}}
+        with mock.patch.object(sp, "_model_prefetch", FakePrefetch):
+            model(x, torch.tensor([0.8]), cap, 4, direct_context=direct, transformer_options=dict(vbar_opts))
+            created_queues.clear()
+            popped_modules.clear()
+            model(x, torch.tensor([0.5]), cap, 4, direct_context=direct, transformer_options=dict(vbar_opts))
+
+        expected_units = list(model.noise_refiner) + list(model.layers) + [model.final_layer]
+        self.assertEqual(len(created_queues), 1)
+        self.assertEqual(created_queues[0], expected_units)
+        self.assertEqual(popped_modules, expected_units)
+
+    def test_auto_attention_mode_selection_and_safeguards(self):
+        from unittest import mock
+        from comfy.ldm.modules.attention import ComfyAttention
+        from comfyui_ming_native import speed_patch as sp
+
+        # Schema exposes 'auto' while keeping 'checkpoint' as default and 7 widgets total
+        schema = MingNativeSpeedPatch.define_schema()
+        attn_inp = next(inp for inp in schema.inputs if inp.id == "attention_mode")
+        self.assertIn("auto", attn_inp.options)
+        self.assertEqual(attn_inp.default, "checkpoint")
+
+        ck_int8_att = ComfyAttention()
+        ck_int8_att.method = "comfy_kitchen_int8"
+        bf16_sdpa_att = ComfyAttention()
+        bf16_sdpa_att.method = None
+
+        created = []
+
+        def fake_override(method, device, tau=0.5):
+            att = ComfyAttention()
+            att.method = method
+            att.tau = tau
+            created.append((method, tau))
+            return att
+
+        cuda_dev = torch.device("cuda", 0)
+        cpu_dev = torch.device("cpu")
+        skip = {0, 1, 16, 17, 18, 28, 29}
+
+        with mock.patch.object(sp, "_make_override_attention", side_effect=fake_override):
+            cache = {}
+            # 1. 1 MP T2I (<5632) on INT8 checkpoint stays on dense checkpoint INT8
+            r_4k = sp._resolve_auto_attention(5, ck_int8_att, 3968, 0.8, None, skip, cuda_dev, 0.5, cache)
+            self.assertIs(r_4k, ck_int8_att)
+
+            # 2. 1 MP T2I (4096 >= 3584) on BF16 SDPA checkpoint upgrades non-skip layers to sol_attn
+            r_bf16_4k = sp._resolve_auto_attention(5, bf16_sdpa_att, 4096, 0.8, None, skip, cuda_dev, 0.5, cache)
+            self.assertEqual(r_bf16_4k.method, "comfy_kitchen_sol")
+            self.assertEqual(r_bf16_4k.tau, 0.5)
+
+            # 3. Edit 1-ref / 2 MP (7424 >= 5632) switches non-skip INT8 layers to sol_attn(tau=0.5)
+            r_7k = sp._resolve_auto_attention(5, ck_int8_att, 7424, 0.8, None, skip, cuda_dev, 0.5, cache)
+            self.assertEqual(r_7k.method, "comfy_kitchen_sol")
+            self.assertEqual(r_7k.tau, 0.5)
+
+            # 4. Protected skip_layers always stay dense checkpoint
+            r_skip = sp._resolve_auto_attention(17, bf16_sdpa_att, 11520, 0.8, None, skip, cuda_dev, 0.5, cache)
+            self.assertIs(r_skip, bf16_sdpa_att)
+
+            # 5. High token count (>=10240) bumps tau to max(sol_tau, 0.75)
+            r_11k = sp._resolve_auto_attention(5, ck_int8_att, 11520, 0.8, None, skip, cuda_dev, 0.5, cache)
+            self.assertEqual(r_11k.method, "comfy_kitchen_sol")
+            self.assertEqual(r_11k.tau, 0.75)
+
+            # 6. Final detail steps (sigma <= 0.25) revert to dense checkpoint even at 11.5k tokens
+            r_final = sp._resolve_auto_attention(5, ck_int8_att, 11520, 0.20, None, skip, cuda_dev, 0.5, cache)
+            self.assertIs(r_final, ck_int8_att)
+
+            # 7. noise_refiner stays native below 5632 and uses dense ck_int8 at >=5632
+            r_nr_4k = sp._resolve_auto_attention(0, bf16_sdpa_att, 3968, -1.0, None, skip, cuda_dev, 0.5, cache, is_noise_refiner=True)
+            self.assertIs(r_nr_4k, bf16_sdpa_att)
+            r_nr_7k = sp._resolve_auto_attention(0, bf16_sdpa_att, 7424, -1.0, None, skip, cuda_dev, 0.5, cache, is_noise_refiner=True)
+            self.assertEqual(r_nr_7k.method, "comfy_kitchen_int8")
+
+            # 8. CPU or explicit mask safely falls back to checkpoint
+            r_cpu = sp._resolve_auto_attention(5, ck_int8_att, 11520, 0.8, None, skip, cpu_dev, 0.5, cache)
+            self.assertIs(r_cpu, ck_int8_att)
+            r_mask = sp._resolve_auto_attention(5, ck_int8_att, 11520, 0.8, torch.ones(1, 1), skip, cuda_dev, 0.5, cache)
+            self.assertIs(r_mask, ck_int8_att)
+
 
 if __name__ == "__main__":
     unittest.main()

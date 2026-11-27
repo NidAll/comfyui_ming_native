@@ -61,6 +61,9 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
     base = comfy.ops.mixed_precision_ops(quantization or {}, dtype, full_precision_mm=full_precision_mm)
 
     class MingMoEExperts(base.MoEExperts):
+        # Opt resident VBAR W4A8 banks into in-place 16-row slab MMA packing for fast small-M MoE dispatch.
+        comfy_gemv_optimized = (not full_precision_mm) and (expert_mode in ("auto", "quantized"))
+
         def _load_from_state_dict(self, state_dict, prefix, *args):
             config = state_dict.get(f"{prefix}comfy_quant")
             format_name = json.loads(config.detach().cpu().numpy().tobytes())["format"] if config is not None else None
@@ -89,6 +92,19 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
             return QuantizedTensor(weight._qdata[rows], weight._layout_cls, dataclasses.replace(params, orig_shape=shape, **per_row))
 
         def _expert_qt_from(self, weight, index):
+            if weight._qdata.ndim == 1 and getattr(weight._params, "mma_packed", False):
+                params = weight._params
+                num_slots = params.s_channel.numel() // self.out_features
+                expert_bytes = weight._qdata.numel() // num_slots
+                r0 = index * self.out_features
+                r1 = r0 + self.out_features
+                shape = (self.out_features, self.in_features)
+                new_params = dataclasses.replace(params, orig_shape=shape, s_channel=params.s_channel[r0:r1])
+                return QuantizedTensor(
+                    weight._qdata[index * expert_bytes : (index + 1) * expert_bytes],
+                    weight._layout_cls,
+                    new_params,
+                )
             if weight._qdata.ndim == 2:
                 return self._bank_rows(weight, index, index + 1)
             params = weight._params
@@ -126,7 +142,7 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
                 return None
             if len(getattr(self, "weight_function", ())) > 0 or len(getattr(self, "bias_function", ())) > 0:
                 return None
-            if weight._qdata.ndim != 2 or inputs.ndim != 2:
+            if inputs.ndim != 2:
                 return None
             if not _layout_supports_fast_cuda(weight._layout_cls, inputs.device):
                 return None
@@ -134,10 +150,36 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
             if getattr(params, "transposed", False) or getattr(params, "tiled", False):
                 return None
             if weight._layout_cls == "AsymW4A8Int8Layout":
-                if getattr(params, "mma_packed", False):
+                mma_packed = bool(getattr(params, "mma_packed", False))
+                if mma_packed:
+                    num_slots = len(index_map) if index_map is not None else self.num_experts
+                    if weight._qdata.ndim != 1 or num_slots <= 0 or weight._qdata.numel() % num_slots != 0:
+                        return None
+                    if params.s_channel.numel() != num_slots * self.out_features:
+                        return None
+                    expert_bytes = weight._qdata.numel() // num_slots
+                    return {
+                        "layout": "w4a8",
+                        "mma_packed": True,
+                        "expert_bytes": expert_bytes,
+                        "decode_lut": getattr(params, "decode_lut", None),
+                        "qdata": weight._qdata,
+                        "s_rel": params.scale,
+                        "s_channel": params.s_channel,
+                        "codebook": params.codebook,
+                        "correction": None,
+                        "group_size": params.group_size,
+                        "convrot_groupsize": params.convrot_groupsize,
+                        "bias": bias,
+                        "index_map": index_map,
+                    }
+                if weight._qdata.ndim != 2:
                     return None
                 return {
                     "layout": "w4a8",
+                    "mma_packed": False,
+                    "expert_bytes": 0,
+                    "decode_lut": None,
                     "qdata": weight._qdata,
                     "s_rel": params.scale,
                     "s_channel": params.s_channel,
@@ -149,6 +191,8 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
                     "index_map": index_map,
                 }
             if weight._layout_cls == "TensorWiseINT8Layout":
+                if weight._qdata.ndim != 2:
+                    return None
                 return {
                     "layout": "int8",
                     "qdata": weight._qdata,
@@ -223,6 +267,24 @@ def ming_operations(quantization, dtype, expert_mode="auto", compute_mode="fast_
             bias = fast_bank["bias"]
             expert_bias = comfy.ops.cast_to_input(bias[index], inputs, copy=False) if bias is not None else None
             if fast_bank["layout"] == "w4a8":
+                if fast_bank["mma_packed"]:
+                    b0 = slot * fast_bank["expert_bytes"]
+                    b1 = b0 + fast_bank["expert_bytes"]
+                    return _w4a8_int8_linear(
+                        inputs,
+                        fast_bank["qdata"][b0:b1],
+                        fast_bank["s_rel"],
+                        fast_bank["s_channel"][r0:r1],
+                        codebook=fast_bank["codebook"],
+                        correction=None,
+                        bias=expert_bias,
+                        group_size=fast_bank["group_size"],
+                        convrot_groupsize=fast_bank["convrot_groupsize"],
+                        out_dtype=inputs.dtype,
+                        mma_packed=True,
+                        input_act=input_act,
+                        decode_lut=fast_bank["decode_lut"],
+                    )
                 correction = fast_bank["correction"]
                 sub_corr = correction[:, r0:r1] if correction is not None else None
                 return _w4a8_int8_linear(

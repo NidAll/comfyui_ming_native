@@ -111,7 +111,7 @@ class MingNativeSpeedPatch(io.ComfyNode):
                 io.Boolean.Input("fuse_rms_mod_qkv", default=True),
                 io.Combo.Input(
                     "attention_mode",
-                    options=["checkpoint", "sol_balanced", "sol_fast", "sol_all", "ck_int8_all", "sdpa"],
+                    options=["checkpoint", "auto", "sol_balanced", "sol_fast", "sol_all", "ck_int8_all", "sdpa"],
                     default="checkpoint",
                 ),
                 io.Float.Input("sol_tau", default=0.5, min=0.1, max=4.0, step=0.05),

@@ -51,16 +51,49 @@ def moe_experts_forward(x, topk_idx, topk_weight, num_experts, gate_up_proj, dow
         if use_fused_swiglu:
             for expert_idx, s0, s1 in active:
                 gu = gate_up_bank.expert_linear(sorted_x[s0:s1], expert_idx)
-                down_out = down_bank.expert_linear_swiglu(gu, expert_idx)
-                sorted_out[s0:s1] = (down_out * weights[s0:s1]).to(sorted_out.dtype)
+                sorted_out[s0:s1] = down_bank.expert_linear_swiglu(gu, expert_idx)
         else:
             for expert_idx, s0, s1 in active:
                 gated = activation(gate_up_bank.expert_linear(sorted_x[s0:s1], expert_idx))
-                sorted_out[s0:s1] = (down_bank.expert_linear(gated, expert_idx) * weights[s0:s1]).to(sorted_out.dtype)
+                sorted_out[s0:s1] = down_bank.expert_linear(gated, expert_idx)
 
+    # Hoist FP32 routing weight scaling + cast out of the 256-expert loop (1 launch/layer vs ~250).
+    sorted_out = (sorted_out.float() * weights).to(sorted_out.dtype)
     out = torch.empty_like(sorted_out)
     out[order] = sorted_out
     return out.view(num_tokens, top_k, -1).sum(dim=1)
+
+
+def _run_mlp_fused(mlp, x, norm=None, residual=None, residual_scale=None):
+    """Run llama.MLP with fused RMSNorm -> CombinedLinear(gate,up) -> SwiGLU -> down_proj (+ optional residual epilogue)."""
+    if (
+        hasattr(comfy.ops, "linear_input_act")
+        and getattr(mlp, "merged_input_act", None) is not None
+        and not getattr(mlp, "comfy_force_forward", False)
+    ):
+        gate_up = mlp.gate_up_proj if mlp.merged_mlp else mlp.combined_gate_up
+        can_fuse_norm = (
+            norm is not None
+            and not getattr(norm, "comfy_force_forward", False)
+            and not getattr(norm, "comfy_force_cast_weights", False)
+            and len(getattr(norm, "weight_function", ())) == 0
+            and getattr(norm, "weight_lowvram_function", None) is None
+        )
+        if can_fuse_norm:
+            combined = comfy.ops.linear_input_act(gate_up, x, "rms_norm", norm.scale(), norm.eps)
+        else:
+            inp = norm(x) if norm is not None else x
+            combined = comfy.ops.linear_input_act(gate_up, inp, None)
+        if combined is not NotImplemented:
+            if residual is not None and residual_scale is not None and x.device.type == "cuda":
+                return comfy.ops.linear_input_act(
+                    mlp.down_proj, combined, mlp.merged_input_act, residual=residual, residual_scale=residual_scale
+                )
+            out = comfy.ops.linear_input_act(mlp.down_proj, combined, mlp.merged_input_act)
+            return residual + out if residual is not None else out
+
+    out = mlp(x, norm=norm)
+    return residual + out if residual is not None else out
 
 
 @dataclass
@@ -113,7 +146,7 @@ class BailingAttention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, device=device, dtype=dtype)
         self.dense = ops.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=False, device=device, dtype=dtype)
 
-    def forward(self, x, attention_mask, freqs_cis, optimized_attention, input_norm=None):
+    def forward(self, x, attention_mask, freqs_cis, optimized_attention, input_norm=None, residual=None, residual_scale=None):
         batch, seq_len, _ = x.shape
         can_fuse_norm = (
             input_norm is not None
@@ -142,7 +175,10 @@ class BailingAttention(nn.Module):
             xq = torch.cat((q_rot, xq[..., self.rope_dim:]), dim=-1)
             xk = torch.cat((k_rot, xk[..., self.rope_dim:]), dim=-1)
         out = optimized_attention(xq, xk, xv, self.num_heads, mask=attention_mask, skip_reshape=True, enable_gqa=True)
-        return self.dense(out)
+        if residual is not None and residual_scale is not None and hasattr(comfy.ops, "linear_input_act") and out.device.type == "cuda":
+            return comfy.ops.linear_input_act(self.dense, out, None, residual=residual, residual_scale=residual_scale)
+        attn_out = self.dense(out)
+        return residual + attn_out if residual is not None else attn_out
 
 
 class BailingGate(nn.Module):
@@ -186,7 +222,7 @@ class BailingSparseMoe(nn.Module):
         self.experts = BailingExperts(config, device=device, dtype=dtype, ops=ops)
         self.shared_experts = MLP(config, device=device, dtype=dtype, ops=ops, intermediate_size=config.moe_intermediate_size)
 
-    def forward(self, x, image_mask, routing_plan=None):
+    def forward(self, x, image_mask, routing_plan=None, residual_scale=None):
         batch, seq_len, hidden = x.shape
         flat = x.reshape(-1, hidden)
 
@@ -233,8 +269,8 @@ class BailingSparseMoe(nn.Module):
                 topk_idx.index_copy_(0, image_pos, i_idx)
                 topk_weight.index_copy_(0, image_pos, i_w)
 
-        out = self.experts(flat, topk_idx, topk_weight)
-        return out.view(batch, seq_len, hidden) + self.shared_experts(x)
+        out = self.experts(flat, topk_idx, topk_weight).view(batch, seq_len, hidden)
+        return _run_mlp_fused(self.shared_experts, x, norm=None, residual=out, residual_scale=residual_scale)
 
 
 class BailingDecoderLayer(nn.Module):
@@ -249,12 +285,22 @@ class BailingDecoderLayer(nn.Module):
         else:
             self.mlp = BailingSparseMoe(config, device=device, dtype=dtype, ops=ops)
 
-    def forward(self, x, attention_mask, freqs_cis, optimized_attention, image_mask, routing_plan=None):
-        x = x + self.attention(x, attention_mask, freqs_cis, optimized_attention, input_norm=self.input_layernorm)
-        h = self.post_attention_layernorm(x)
+    def forward(self, x, attention_mask, freqs_cis, optimized_attention, image_mask, routing_plan=None, residual_scale=None):
+        x = self.attention(
+            x,
+            attention_mask,
+            freqs_cis,
+            optimized_attention,
+            input_norm=self.input_layernorm,
+            residual=x,
+            residual_scale=residual_scale,
+        )
         if self.dense:
-            return x + self.mlp(h)
-        return x + self.mlp(h, image_mask, routing_plan=routing_plan)
+            return _run_mlp_fused(
+                self.mlp, x, norm=self.post_attention_layernorm, residual=x, residual_scale=residual_scale
+            )
+        h = self.post_attention_layernorm(x)
+        return x + self.mlp(h, image_mask, routing_plan=routing_plan, residual_scale=residual_scale)
 
 
 def _build_routing_plan(batch, seq_len, blocks, device):
@@ -341,6 +387,7 @@ class BailingMoeV2(nn.Module):
                 list(self.layers), x.device, {"prefetch_dynamic_vbars": True}
             )
 
+        residual_scale = torch.ones(x.shape[-1], device=x.device, dtype=x.dtype) if x.device.type == "cuda" else None
         captured = []
         try:
             for i, layer in enumerate(self.layers):
@@ -348,7 +395,15 @@ class BailingMoeV2(nn.Module):
                     captured.append(x)
                 if prefetch_queue is not None:
                     _model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, layer, x.dtype)
-                x = layer(x, mask, freqs_cis, optimized_attention, image_mask, routing_plan=routing_plan)
+                x = layer(
+                    x,
+                    mask,
+                    freqs_cis,
+                    optimized_attention,
+                    image_mask,
+                    routing_plan=routing_plan,
+                    residual_scale=residual_scale,
+                )
         finally:
             _drain_prefetch_queue(prefetch_queue, x.device)
         x = self.norm(x)
@@ -356,18 +411,51 @@ class BailingMoeV2(nn.Module):
         return x, captured
 
 
+class MingConnectorBlock(TransformerBlock):
+    """TransformerBlock with fused post_attention_layernorm -> CombinedLinear MLP -> SwiGLU -> residual."""
+
+    def forward(
+        self,
+        x,
+        attention_mask=None,
+        freqs_cis=None,
+        optimized_attention=None,
+        past_key_value=None,
+        residual_scale=None,
+    ):
+        residual = x
+        h = self.input_layernorm(x)
+        attn_out, present_key_value = self.self_attn(
+            hidden_states=h,
+            attention_mask=attention_mask,
+            freqs_cis=freqs_cis,
+            optimized_attention=optimized_attention,
+            past_key_value=past_key_value,
+        )
+        x = residual + attn_out
+        x = _run_mlp_fused(
+            self.mlp,
+            x,
+            norm=self.post_attention_layernorm,
+            residual=x,
+            residual_scale=residual_scale,
+        )
+        return x, present_key_value
+
+
 class MingConnector(nn.Module):
     def __init__(self, config, device=None, dtype=None, ops=None, vbar_prefetch=True):
         super().__init__()
         self.config = config
         self.vbar_prefetch = vbar_prefetch
-        self.layers = nn.ModuleList([TransformerBlock(config, index=i, device=device, dtype=dtype, ops=ops) for i in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([MingConnectorBlock(config, index=i, device=device, dtype=dtype, ops=ops) for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype)
 
     def forward(self, x):
         position_ids = torch.arange(x.shape[1], device=x.device).unsqueeze(0)
         freqs_cis = precompute_freqs_cis(self.config.head_dim, position_ids, self.config.rope_theta, device=x.device)
         optimized_attention = optimized_attention_for_device(x.device, mask=False, small_input=True)
+        residual_scale = torch.ones(x.shape[-1], device=x.device, dtype=x.dtype) if x.device.type == "cuda" else None
 
         prefetch_queue = None
         if self.vbar_prefetch and _model_prefetch is not None:
@@ -379,7 +467,13 @@ class MingConnector(nn.Module):
             for layer in self.layers:
                 if prefetch_queue is not None:
                     _model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, layer, x.dtype)
-                x, _ = layer(x, attention_mask=None, freqs_cis=freqs_cis, optimized_attention=optimized_attention)
+                x, _ = layer(
+                    x,
+                    attention_mask=None,
+                    freqs_cis=freqs_cis,
+                    optimized_attention=optimized_attention,
+                    residual_scale=residual_scale,
+                )
         finally:
             _drain_prefetch_queue(prefetch_queue, x.device)
         return self.norm(x)
